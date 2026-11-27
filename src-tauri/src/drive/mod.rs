@@ -5,6 +5,7 @@ mod c139;
 mod guangya;
 mod lanzou;
 mod lanzou_classic;
+mod lanzou_pc;
 mod pan115;
 mod pan115_crypto;
 mod pan123;
@@ -37,6 +38,8 @@ pub enum DriveKind {
     Quark,
     Uc,
     Lanzou,
+    /// 经典版蓝奏云（lanzou.com / woozooo.com），和优享版是两套账号
+    LanzouClassic,
     Xunlei,
     C139,
     Guangya,
@@ -54,6 +57,7 @@ impl DriveKind {
             Self::Quark => "quark",
             Self::Uc => "uc",
             Self::Lanzou => "lanzou",
+            Self::LanzouClassic => "lanzouclassic",
             Self::Xunlei => "xunlei",
             Self::C139 => "c139",
             Self::Guangya => "guangya",
@@ -71,6 +75,7 @@ impl DriveKind {
             Self::Quark => "夸克网盘",
             Self::Uc => "UC 网盘",
             Self::Lanzou => "蓝奏云",
+            Self::LanzouClassic => "蓝奏云经典版",
             Self::Xunlei => "迅雷云盘",
             Self::C139 => "移动云盘",
             Self::Guangya => "光鸭云盘",
@@ -89,6 +94,7 @@ impl DriveKind {
             Self::Quark => "0",
             Self::Uc => "0",
             Self::Lanzou => "d-1",
+            Self::LanzouClassic => "-1",
             Self::Xunlei => "0",
             Self::C139 => "/",
             Self::Guangya => "root",
@@ -255,6 +261,7 @@ pub async fn connect(
         DriveKind::Pan115 => Ok(Arc::new(pan115::Pan115::login(http, &credentials).await?)),
         DriveKind::Pan123 => Ok(Arc::new(pan123::Pan123::login(http, &credentials).await?)),
         DriveKind::Lanzou => Ok(Arc::new(lanzou::Lanzou::login(http, &credentials).await?)),
+        DriveKind::LanzouClassic => Ok(Arc::new(lanzou_pc::LanzouPc::login(&credentials).await?)),
         DriveKind::Xunlei => Ok(Arc::new(xunlei::Xunlei::login(http, account_id, &credentials).await?)),
         DriveKind::C139 => Ok(Arc::new(c139::C139::login(http, &credentials).await?)),
         DriveKind::Guangya => Ok(Arc::new(guangya::GuangYa::login(http, account_id, &credentials).await?)),
@@ -263,7 +270,7 @@ pub async fn connect(
     }
 }
 
-const TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
+pub const TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
 
 fn format_time(rfc3339: &str) -> Option<String> {
     let time = DateTime::parse_from_rfc3339(rfc3339).ok()?;

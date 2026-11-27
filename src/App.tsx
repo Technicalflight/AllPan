@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { AddDriveDialog } from "@/components/dialogs/add-drive-dialog";
 import { FileBrowser } from "@/components/files/file-browser";
+import { HubPage } from "@/components/hub/hub-page";
 import { AppSidebar } from "@/components/layout/app-sidebar";
 import { TitleBar } from "@/components/layout/title-bar";
 import { TitleBarSlotProvider } from "@/components/layout/title-bar-slot";
@@ -30,6 +31,7 @@ function App() {
   if (shown.type === "transfers") content = <TransferList />;
   else if (shown.type === "settings") content = <SettingsPage />;
   else if (shown.type === "shareLink") content = <ShareLinkPage />;
+  else if (shown.type === "hub") content = <HubPage />;
   else if (shownDrive && shown.type === "trash") {
     content = (
       <TrashPage

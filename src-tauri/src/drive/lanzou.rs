@@ -73,7 +73,14 @@ impl Lanzou {
         };
         let login: LoginData = drive
             .post_json("/unproved/login", false, json!({ "loginName": account, "loginPwd": password }))
-            .await?;
+            .await
+            .map_err(|err| match err {
+                // 优享版（ilanzou.com）和经典版（lanzou.com / woozooo.com）是两套账号，互不通用
+                AppError::Api(message) if message.contains("账号不存在") => AppError::Auth(format!(
+                    "{message}。这里登录的是蓝奏云优享版（www.ilanzou.com）；经典版蓝奏云（lanzou.com）的账号不能在这里登录"
+                )),
+                other => other,
+            })?;
         if login.app_token.len() < 16 {
             return Err(AppError::Auth("登录成功但没有拿到有效的令牌，请检查账号密码".into()));
         }
@@ -299,8 +306,7 @@ impl Lanzou {
         let response = self.http.get(url).headers(self.headers(false)).send().await?;
         let status = response.status();
         let bytes = response.bytes().await?;
-        let envelope = Self::envelope(&bytes, status)?;
-        Self::check(envelope.code, envelope.message)?;
+        let envelope = Self::checked(&bytes, status)?;
         let data = envelope.data.unwrap_or(Value::Null);
         let list = data.get("list").and_then(Value::as_array).cloned().unwrap_or_default();
         Ok(list
@@ -407,6 +413,18 @@ impl Lanzou {
         Err(AppError::Api(format!("{message}（code {}）", code.unwrap_or_default())))
     }
 
+    /// 解析响应并检查 code；失败时把原始返回打到日志，方便对照是哪个接口、什么原因
+    fn checked(bytes: &[u8], status: reqwest::StatusCode) -> Result<Envelope> {
+        let mut envelope = Self::envelope(bytes, status)?;
+        if let Err(err) = Self::check(envelope.code, envelope.message.take()) {
+            let raw = String::from_utf8_lossy(bytes);
+            let raw: String = raw.chars().take(800).collect();
+            eprintln!("[allpan] 蓝奏云接口失败（HTTP {status}）：{raw}");
+            return Err(err);
+        }
+        Ok(envelope)
+    }
+
     fn envelope(bytes: &[u8], status: reqwest::StatusCode) -> Result<Envelope> {
         serde_json::from_slice(bytes).map_err(|_| {
             if status.is_success() {
@@ -428,8 +446,7 @@ impl Lanzou {
         let response = self.http.get(url).headers(self.headers(false)).send().await?;
         let status = response.status();
         let bytes = response.bytes().await?;
-        let envelope = Self::envelope(&bytes, status)?;
-        Self::check(envelope.code, envelope.message)?;
+        let envelope = Self::checked(&bytes, status)?;
         Ok(serde_json::from_value(envelope.data.unwrap_or(Value::Null))?)
     }
 
@@ -450,8 +467,7 @@ impl Lanzou {
             .await?;
         let status = response.status();
         let bytes = response.bytes().await?;
-        let envelope = Self::envelope(&bytes, status)?;
-        Self::check(envelope.code, envelope.message)?;
+        let envelope = Self::checked(&bytes, status)?;
         Ok(serde_json::from_value(envelope.data.unwrap_or(Value::Null))?)
     }
 
@@ -466,8 +482,7 @@ impl Lanzou {
         let response = request.send().await?;
         let status = response.status();
         let bytes = response.bytes().await?;
-        let envelope = Self::envelope(&bytes, status)?;
-        Self::check(envelope.code, envelope.message)?;
+        Self::checked(&bytes, status)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -658,10 +673,11 @@ impl Drive for Lanzou {
         let bytes = response.bytes().await?;
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|_| AppError::Api("蓝奏云下载响应无法解析".into()))?;
-        Self::check(
-            value.get("code").and_then(Value::as_i64),
-            value.get("message").and_then(Value::as_str).map(str::to_owned),
-        )?;
+        let message = value.get("message").or_else(|| value.get("msg")).and_then(Value::as_str);
+        if let Err(err) = Self::check(value.get("code").and_then(Value::as_i64), message.map(str::to_owned)) {
+            eprintln!("[allpan] 蓝奏云下载接口失败：{}", value.to_string().chars().take(800).collect::<String>());
+            return Err(err);
+        }
         let file_url = value
             .get("url")
             .and_then(Value::as_str)
@@ -871,10 +887,11 @@ impl Drive for Lanzou {
         let bytes = response.bytes().await?;
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|_| AppError::Api("蓝奏云下载响应无法解析".into()))?;
-        Self::check(
-            value.get("code").and_then(Value::as_i64),
-            value.get("message").and_then(Value::as_str).map(str::to_owned),
-        )?;
+        let message = value.get("message").or_else(|| value.get("msg")).and_then(Value::as_str);
+        if let Err(err) = Self::check(value.get("code").and_then(Value::as_i64), message.map(str::to_owned)) {
+            eprintln!("[allpan] 蓝奏云下载接口失败：{}", value.to_string().chars().take(800).collect::<String>());
+            return Err(err);
+        }
         let file_url = value
             .get("url")
             .and_then(Value::as_str)
@@ -966,6 +983,8 @@ fn format_local(value: &str) -> Option<String> {
 #[derive(Deserialize)]
 struct Envelope {
     code: Option<i64>,
+    // 部分接口的错误文案放在 msg 里
+    #[serde(alias = "msg")]
     message: Option<String>,
     #[serde(default)]
     data: Option<Value>,

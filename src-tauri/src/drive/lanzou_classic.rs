@@ -22,7 +22,7 @@ use crate::share_link::LANZOU_CLASSIC;
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
                   Chrome/131.0.0.0 Safari/537.36";
 /// 单文件分享在列表里的 fid
-const SELF_FILE: &str = "self";
+pub(super) const SELF_FILE: &str = "self";
 const MAX_HOPS: usize = 8;
 const MAX_FOLDER_PAGES: u32 = 500;
 const MAX_PAGE_BYTES: usize = 2_000_000;
@@ -43,11 +43,12 @@ static HOST: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(?:[a-z0-9-]+\.)*(?:lanzou[a-z]?|lan[zs]o[ux]|lanzn)\.(?:com|net|org|cn)$"));
 static CHALLENGE: LazyLock<Regex> = LazyLock::new(|| re(r"\barg1\s*=\s*'([0-9A-Fa-f]{40})'"));
 static IFRAME: LazyLock<Regex> = LazyLock::new(|| re(r#"<iframe[^>]+src=["']([^"']+)["']"#));
-static AJAX_FILE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:ajaxm|ajaxfile)\.php\?file=(\d+)"));
+/// 下载接口文件名见过 ajaxm.php、ajaxfile.php、ajaxfiles.php
+static AJAX_FILE: LazyLock<Regex> = LazyLock::new(|| re(r"ajax(?:m|files?)\.php\?file=(\d+)"));
 static FILE_PARAM: LazyLock<Regex> = LazyLock::new(|| re(r"\bfile=(\d+)"));
 static AJAX_SCRIPT_URL: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"['"]?url['"]?\s*:\s*['"]((?:\./)?[^'"]*ajax(?:m|file)\.php\?file=\d+[^'"]*)['"]"#));
-static AJAX_ABSOLUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"https?://[^'"\s]+/(?:ajaxm|ajaxfile)\.php\?file=\d+"#));
+    LazyLock::new(|| re(r#"['"]?url['"]?\s*:\s*['"]((?:\./)?[^'"]*ajax(?:m|files?)\.php\?file=\d+[^'"]*)['"]"#));
+static AJAX_ABSOLUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"https?://[^'"\s]+/ajax(?:m|files?)\.php\?file=\d+"#));
 static FOLDER_URL: LazyLock<Regex> = LazyLock::new(|| re(r#"url\s*:\s*['"]([^'"]*filemoreajax\.php[^'"]*)['"]"#));
 static DATA_OBJECT: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)\bdata\s*:\s*\{([^{}]*)\}"));
 static JS_PROP: LazyLock<Regex> = LazyLock::new(|| {
@@ -211,12 +212,15 @@ impl Classic {
         if with_pwd && session.pwd.is_empty() {
             return Err(AppError::Invalid("这个蓝奏云分享需要提取码".into()));
         }
-        let ajax = ajax_url(&html, &page_url, &file_id, with_pwd)?;
-        let fields = download_fields(&html, with_pwd.then_some(session.pwd.as_str()))?;
-        let json = self.form_post(&ajax, &fields, page_url.as_str(), &origin).await?;
-        if zt(&json) != 1 {
-            return Err(info_error(&json));
-        }
+        let pwd = with_pwd.then_some(session.pwd.as_str());
+        let json = match self.down_process(&html, &page_url, &file_id, pwd, &origin).await {
+            // 页面上没认出提取码输入框，服务端却说提取码不对：手里有提取码就按提取码分支再试一次
+            Err(AppError::Invalid(message)) if !with_pwd && !session.pwd.is_empty() && message.contains("提取码") => {
+                eprintln!("[allpan] 蓝奏云分享页没认出提取码输入框，改按提取码分支重试");
+                self.down_process(&html, &page_url, &file_id, Some(session.pwd.as_str()), &origin).await?
+            }
+            other => other?,
+        };
         let dom = json.get("dom").and_then(Value::as_str).unwrap_or_default();
         let rel = json.get("url").and_then(Value::as_str).unwrap_or_default();
         if dom.is_empty() || rel.is_empty() || rel.starts_with('/') || rel.contains("://") {
@@ -235,6 +239,31 @@ impl Classic {
             },
             cleanup: None,
         })
+    }
+
+    /// 调下载接口（action=downprocess）；pwd 有值走提取码分支（p + kd），否则走 websign 分支
+    async fn down_process(&self, html: &str, page_url: &Url, file_id: &str, pwd: Option<&str>, origin: &str) -> Result<Value> {
+        // 接口地址只按页面本身判断：重试换成提取码分支时也要发到同一个接口（猜出来的 ajaxfile.php 会回 407）
+        let ajax = ajax_url(html, page_url, file_id, page_needs_pwd(html))?;
+        let fields = download_fields(html, pwd)?;
+        let json = self.form_post(&ajax, &fields, page_url.as_str(), origin).await?;
+        if zt(&json) != 1 {
+            eprintln!(
+                "[allpan] 蓝奏云下载接口拒绝（{}提取码，{}）：{json}",
+                if pwd.is_some() { "带" } else { "不带" },
+                ajax.path(),
+            );
+            // 只记字段名和长度（不记提取码），外加页面里构造下载请求的那段脚本，方便对照
+            let sent: Vec<String> = fields.iter().map(|(k, v)| format!("{k}({}位)", v.chars().count())).collect();
+            eprintln!(
+                "[allpan] 蓝奏云下载请求页面 {}，发送字段 {}；页面脚本：{}",
+                page_url.path(),
+                sent.join(", "),
+                script_snippet(html),
+            );
+            return Err(info_error(&json));
+        }
+        Ok(json)
     }
 
     async fn list_page(&self, session: &ClassicSession, pg: u32) -> Result<Vec<Value>> {
@@ -289,9 +318,21 @@ impl Classic {
                         };
                         return Ok((url, size));
                     }
-                    let body = self.request(Method::GET, &url, &referer, &[DOWN_IP]).send().await?.text().await?;
+                    // 下载节点也可能回压缩过的页面，不解开就认不出人机校验
+                    let page = self.request(Method::GET, &url, &referer, &[DOWN_IP]).send().await?;
+                    let page_status = page.status().as_u16();
+                    let body = super::lanzou_pc::read_text(page).await?;
+                    let describe = |why: &str| {
+                        let head: String = body.chars().take(400).collect();
+                        eprintln!(
+                            "[allpan] 蓝奏云直链节点 {host}{} {why}（HEAD {status}，GET {page_status}）：{}",
+                            url.path(),
+                            head.replace(['\n', '\r'], " "),
+                        );
+                    };
                     if let Some(cookie) = challenge_cookie(&body) {
                         if !challenged.insert(host.clone()) {
+                            describe("带上校验 Cookie 后仍然回人机校验页");
                             return Err(verify_required());
                         }
                         self.set_cookie(&host, "acw_sc__v2", &cookie);
@@ -301,6 +342,7 @@ impl Classic {
                         url = self.submit_verify(&url, &body).await?;
                         continue;
                     }
+                    describe("返回了认不出的页面");
                     return Err(verify_required());
                 }
                 403 | 404 | 410 => return Err(AppError::Api("蓝奏云下载地址已失效，请重试".into())),
@@ -362,11 +404,17 @@ impl Classic {
             if status.as_u16() == 429 {
                 return Err(too_frequent());
             }
+            let encoding = response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             let bytes = response.bytes().await?;
             if bytes.len() > MAX_PAGE_BYTES {
                 return Err(AppError::Api("蓝奏云分享页过大，无法解析".into()));
             }
-            let body = String::from_utf8_lossy(&bytes).into_owned();
+            let body = String::from_utf8_lossy(&super::lanzou_pc::decompress(&encoding, &bytes)).into_owned();
             if let Some(cookie) = challenge_cookie(&body) {
                 if !challenged.insert(host.clone()) {
                     return Err(verify_required());
@@ -404,8 +452,10 @@ impl Classic {
         if status.as_u16() == 429 {
             return Err(too_frequent());
         }
-        let body = response.text().await?;
+        let body = super::lanzou_pc::read_text(response).await?;
         serde_json::from_str(&body).map_err(|_| {
+            let head: String = body.chars().take(300).collect();
+            eprintln!("[allpan] 蓝奏云接口 {} 返回的不是 JSON（HTTP {status}）：{head}", url.path());
             if body.trim_start().starts_with('<') {
                 AppError::Api("蓝奏云返回了验证页面，请稍后重试".into())
             } else {
@@ -508,7 +558,7 @@ fn info_error(json: &Value) -> AppError {
 }
 
 /// zt 可能是数字也可能是字符串
-fn zt(json: &Value) -> i64 {
+pub(super) fn zt(json: &Value) -> i64 {
     match json.get("zt") {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(-1),
         Some(Value::String(s)) => s.trim().parse().unwrap_or(-1),
@@ -517,7 +567,7 @@ fn zt(json: &Value) -> i64 {
 }
 
 /// 分享页、下载接口只允许在蓝奏云自己的域名上（下载接口可能在 woozooo.com）
-fn is_trusted(url: &Url) -> bool {
+pub(super) fn is_trusted(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     matches!(url.scheme(), "http" | "https")
         && (HOST.is_match(&host) || host == "woozooo.com" || host.ends_with(".woozooo.com"))
@@ -591,6 +641,21 @@ fn js_properties(source: &str, page: &str) -> HashMap<String, String> {
         props.insert(key.as_str().to_owned(), value);
     }
     props
+}
+
+/// 页面里 downprocess 前后各 400 字，压成一行；找不到就给开头 800 字
+fn script_snippet(html: &str) -> String {
+    let mut parts = Vec::new();
+    for (i, _) in html.match_indices("downprocess").take(4) {
+        let start = html[..i].char_indices().rev().nth(400).map_or(0, |(p, _)| p);
+        let end = html[i..].char_indices().nth(400).map_or(html.len(), |(p, _)| i + p);
+        parts.push(html[start..end].replace(['\n', '\r'], " "));
+    }
+    if parts.is_empty() {
+        html.chars().take(800).collect::<String>().replace(['\n', '\r'], " ")
+    } else {
+        parts.join(" …… ")
+    }
 }
 
 fn page_needs_pwd(html: &str) -> bool {
@@ -674,7 +739,7 @@ fn download_fields(html: &str, pwd: Option<&str>) -> Result<Vec<(String, String)
 }
 
 /// 人机校验页给 40 位十六进制 arg1：按固定位置重排后和掩码逐字节异或，就是 acw_sc__v2
-fn challenge_cookie(html: &str) -> Option<String> {
+pub(super) fn challenge_cookie(html: &str) -> Option<String> {
     const POS: [usize; 40] = [
         15, 35, 29, 24, 33, 16, 1, 38, 10, 9, 19, 31, 40, 27, 22, 23, 25, 13, 6, 11, 39, 18, 20, 8, 14, 21, 32, 26, 2,
         30, 7, 4, 17, 5, 3, 28, 34, 37, 12, 36,
@@ -701,7 +766,7 @@ fn extract_title(html: &str) -> String {
         .unwrap_or_else(|| "蓝奏云分享".into())
 }
 
-fn unescape_html(text: &str) -> String {
+pub(super) fn unescape_html(text: &str) -> String {
     text.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
@@ -715,7 +780,7 @@ fn page_size(html: &str) -> Option<u64> {
 }
 
 /// "1.5 M"、"300 K" 这类展示大小
-fn parse_size(text: &str) -> Option<u64> {
+pub(super) fn parse_size(text: &str) -> Option<u64> {
     let c = SIZE_TEXT.captures(text)?;
     let value: f64 = c[1].parse().ok()?;
     let factor: f64 = match c[2].to_ascii_uppercase().as_str() {
@@ -795,6 +860,21 @@ mod tests {
         let fields = download_fields(html, Some("ab12")).unwrap();
         assert_eq!(fields[1], ("sign".to_owned(), "REAL_SIGN".to_owned()));
         assert!(fields.contains(&("p".to_owned(), "ab12".to_owned())));
+    }
+
+    #[test]
+    fn ajaxfiles_endpoint() {
+        let html = r#"var wp_sign = 'AmRbZQs6'; var ajaxdata = 'RnEK'; var kdns =1;
+            $.ajax({ type : 'post', url : '/ajaxfiles.php?file=333417922',
+            data : { 'action':'downprocess','websignkey':ajaxdata,'signs':ajaxdata,'sign':wp_sign,'websign':'','kd':kdns,'ves':1 } });"#;
+        let page = Url::parse("https://wwi.lanzoup.com/fn").unwrap();
+        assert_eq!(capture(&AJAX_FILE, html).as_deref(), Some("333417922"));
+        let url = ajax_url(html, &page, "333417922", false).unwrap();
+        assert_eq!(url.path(), "/ajaxfiles.php");
+        assert_eq!(url.query(), Some("file=333417922"));
+        let fields = download_fields(html, None).unwrap();
+        assert!(fields.contains(&("sign".to_owned(), "AmRbZQs6".to_owned())));
+        assert!(fields.contains(&("websignkey".to_owned(), "RnEK".to_owned())));
     }
 
     #[test]

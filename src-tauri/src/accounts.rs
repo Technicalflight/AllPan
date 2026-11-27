@@ -32,12 +32,12 @@ struct AccountMeta {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveAccount {
-    id: String,
-    kind: DriveKind,
-    name: String,
-    root_fid: &'static str,
-    used: u64,
-    total: u64,
+    pub id: String,
+    pub kind: DriveKind,
+    pub name: String,
+    pub root_fid: &'static str,
+    pub used: u64,
+    pub total: u64,
 }
 
 impl From<&AccountMeta> for DriveAccount {

@@ -2,6 +2,7 @@ mod accounts;
 mod commands;
 mod drive;
 mod error;
+mod hub;
 mod preview;
 mod secrets;
 mod share_link;
@@ -27,6 +28,9 @@ pub fn run() {
             let transfers = Arc::new(transfer::TransferManager::new(app.handle().clone(), &data_dir)?);
             transfers.start();
             app.manage(transfers);
+            let hub = hub::Hub::new(app.handle().clone(), &data_dir)?;
+            hub.start_if_enabled();
+            app.manage(hub);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -71,6 +75,13 @@ pub fn run() {
             commands::set_speed_limit,
             commands::notify,
             commands::drive_icon,
+            hub::commands::hub_config,
+            hub::commands::hub_save,
+            hub::commands::hub_keys,
+            hub::commands::hub_reset_key,
+            hub::commands::hub_start,
+            hub::commands::hub_stop,
+            hub::commands::hub_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

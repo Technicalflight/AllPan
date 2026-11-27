@@ -25,7 +25,9 @@ export function SecretInput({
         aria-label={visible ? "隐藏内容" : "显示内容"}
         aria-pressed={visible}
         disabled={props.disabled}
-        className="absolute top-1/2 right-0.5 size-7 -translate-y-1/2 text-muted-foreground"
+        // 用 inset-y-0 + my-auto 垂直居中，不用 translate：按钮按下时的 translate-y-px 会顶掉居中的位移，
+        // 点一下就跳半个按钮高。这里也去掉按下位移和 transition-all，只保留颜色过渡
+        className="absolute inset-y-0 right-0.5 my-auto size-7 text-muted-foreground transition-colors active:not-aria-[haspopup]:translate-y-0"
         onClick={() => setVisible((v) => !v)}
       >
         {visible ? <EyeOff /> : <Eye />}

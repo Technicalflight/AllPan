@@ -8,7 +8,7 @@ export interface DriveFile {
   time: string | null;
 }
 
-export type DriveKind = "alipan" | "baidu" | "pan115" | "pan123" | "quark" | "uc" | "lanzou" | "xunlei" | "c139" | "guangya" | "webdav" | "local";
+export type DriveKind = "alipan" | "baidu" | "pan115" | "pan123" | "quark" | "uc" | "lanzou" | "lanzouclassic" | "xunlei" | "c139" | "guangya" | "webdav" | "local";
 
 export interface DriveAccount {
   id: string;
@@ -64,4 +64,5 @@ export type AppView =
   | { type: "trash"; driveId: string }
   | { type: "transfers" }
   | { type: "settings" }
-  | { type: "shareLink" };
+  | { type: "shareLink" }
+  | { type: "hub" };

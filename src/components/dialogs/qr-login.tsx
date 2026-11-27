@@ -20,6 +20,7 @@ const SCANNING_HINTS: Record<DriveKind, string> = {
   uc: "",
   pan123: "",
   lanzou: "",
+  lanzouclassic: "",
   xunlei: "",
   c139: "",
   guangya: "",

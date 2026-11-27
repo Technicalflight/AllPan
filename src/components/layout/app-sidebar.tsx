@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowDownUp, Ellipsis, Link2, Plus, Settings, Trash, Trash2 } from "lucide-react";
+import { ArrowDownUp, Ellipsis, Link2, Network, Plus, Settings, Trash, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { DriveBackdrop, DriveIcon } from "@/components/common/file-icon";
 import { ConfirmDialog } from "@/components/dialogs/confirm-dialog";
@@ -160,6 +160,16 @@ export function AppSidebar({ view, onViewChange, onAddDrive }: AppSidebarProps) 
       <SidebarFooter>
         {activeDrive && activeDrive.total > 0 && <QuotaCard drive={activeDrive} />}
         <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              tooltip="集中盘"
+              isActive={view.type === "hub"}
+              onClick={() => onViewChange({ type: "hub" })}
+            >
+              <Network />
+              <span>集中盘</span>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
           <SidebarMenuItem>
             <SidebarMenuButton
               tooltip="设置"

@@ -190,7 +190,7 @@ pub async fn delete_files(manager: State<'_, DriveManager>, drive_id: String, fi
 }
 
 /// 提取码为空视为不设；否则必须是 4 位字母或数字
-fn share_options(options: ShareOptions) -> Result<ShareOptions> {
+pub(crate) fn share_options(options: ShareOptions) -> Result<ShareOptions> {
     if options.expire_days == Some(0) {
         return Err(AppError::Invalid("有效期至少 1 天".into()));
     }

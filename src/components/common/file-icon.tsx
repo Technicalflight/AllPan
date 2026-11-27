@@ -113,6 +113,7 @@ const DRIVE_TINT: Record<DriveKind, string> = {
   uc: "from-orange-400 to-amber-500",
   pan123: "from-cyan-400 to-sky-600",
   lanzou: "from-teal-400 to-emerald-600",
+  lanzouclassic: "from-sky-400 to-teal-500",
   xunlei: "from-blue-500 to-cyan-500",
   c139: "from-sky-400 to-blue-500",
   guangya: "from-amber-400 to-orange-500",

@@ -99,7 +99,53 @@ export type QrPoll =
   | { status: "waiting" | "scanned" | "expired" | "canceled" }
   | { status: "confirmed"; drive: DriveAccount };
 
+/** 集中盘往根目录写文件时挑网盘的策略，见 src-tauri/src/hub/mod.rs */
+export type HubStrategy = "mostFree" | "roundRobin" | "weighted" | "primary";
+
+export interface HubMember {
+  driveId: string;
+  enabled: boolean;
+  /** 根目录里显示的文件夹名，空则用网盘名称 */
+  alias: string;
+  /** 0 到 100，0 表示不参与自动分配 */
+  weight: number;
+}
+
+export interface HubConfig {
+  autoStart: boolean;
+  bind: string;
+  port: number;
+  /** 是否接受只读密钥；关掉后只有管理员密钥能用 */
+  readerEnabled: boolean;
+  strategy: HubStrategy;
+  /** 所有已登录网盘都加入，members 只提供别名、权重和顺序 */
+  includeAll: boolean;
+  members: HubMember[];
+}
+
+/** admin：所有操作；reader：只能浏览和下载 */
+export type HubRole = "admin" | "reader";
+
+/** 存在系统凭据管理器里，不在配置文件中 */
+export interface HubKeys {
+  adminKey: string;
+  readerKey: string;
+}
+
+export interface HubStatus {
+  running: boolean;
+  urls: string[];
+  error: string | null;
+}
+
 export const api = {
+  hubConfig: () => call<HubConfig>("hub_config"),
+  hubSave: (config: HubConfig) => call<HubConfig>("hub_save", { config }),
+  hubKeys: () => call<HubKeys>("hub_keys"),
+  hubResetKey: (role: HubRole) => call<HubKeys>("hub_reset_key", { role }),
+  hubStart: () => call<HubStatus>("hub_start"),
+  hubStop: () => call<HubStatus>("hub_stop"),
+  hubStatus: () => call<HubStatus>("hub_status"),
   /** 网盘官网图标的 data URL，后端抓取并缓存 */
   driveIcon: (kind: DriveKind) => call<string>("drive_icon", { kind }),
   listDrives: () => call<DriveAccount[]>("list_drives"),

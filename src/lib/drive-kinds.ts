@@ -102,9 +102,21 @@ export const DRIVE_KINDS: Record<DriveKind, DriveKindMeta> = {
     rootFid: "d-1",
     defaultTotal: 10 * GB,
     fields: [
-      { key: "account", label: "账号", placeholder: "手机号或邮箱" },
+      // 走的是优享版接口，经典版（lanzou.com）账号登不上
+      { key: "account", label: "账号", placeholder: "优享版（ilanzou.com）的手机号或邮箱" },
       { key: "password", label: "密码", secret: true },
     ],
+  },
+  lanzouclassic: {
+    kind: "lanzouclassic",
+    label: "蓝奏云经典版",
+    rootFid: "-1",
+    // 经典版没有容量接口
+    defaultTotal: 0,
+    // 和 123 云盘一样是账号 + 密码（在 lanzou.com / woozooo.com 登录用的那个）
+    get fields() {
+      return DRIVE_KINDS.pan123.fields;
+    },
   },
   xunlei: {
     kind: "xunlei",

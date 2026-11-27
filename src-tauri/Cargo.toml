@@ -60,6 +60,8 @@ quick-xml = "0.37"
 flate2 = "1"
 # 经典蓝奏云没有接口，只能从分享页脚本里抠参数
 regex = "1"
+# 集中盘：对外的 HTTP 服务（REST + WebDAV）
+axum = "0.8"
 
 # 凭据存进系统凭据管理器，各平台需要显式启用后端，否则会退回到内存里的 mock 存储
 [target.'cfg(windows)'.dependencies]

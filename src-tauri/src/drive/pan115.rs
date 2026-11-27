@@ -301,6 +301,18 @@ impl Drive for Pan115 {
             .map(|entry| {
                 let time = entry.ptime.as_deref().and_then(format_local);
                 let is_dir = entry.is_dir();
+                // 带 fid 或有大小却被判成文件夹的条目最可疑，记下字段方便对照
+                if is_dir && (!entry.fid.is_empty() || entry.size > 0) {
+                    eprintln!(
+                        "[allpan] 115 列表条目判成了文件夹：name={:?} fid={} cid={} fc={} s={} pc={}",
+                        entry.name,
+                        entry.fid,
+                        entry.cid,
+                        entry.file_category,
+                        entry.size,
+                        if entry.pc.is_empty() { "无" } else { "有" },
+                    );
+                }
                 // 列表里文件夹没有 fid，它自己的 ID 在 cid；拿 fid 会得到 "0"，点进去又回到根目录
                 let id = if is_dir && entry.fid.is_empty() { &entry.cid } else { &entry.fid };
                 DriveFile {
@@ -470,16 +482,19 @@ impl Drive for Pan115 {
         let file = File::open(src).await?;
         let stream = FramedRead::new(file, BytesCodec::new());
         let body = reqwest::Body::wrap_stream(stream);
+        // OSS PostObject 必须带 Signature；file 要放在最后。文件部分给出长度，整个表单才有
+        // Content-Length，OSS 不接受分块传输的表单
         let form = reqwest::multipart::Form::new()
             .text("name", name.to_owned())
             .text("key", object.to_owned())
             .text("policy", policy.to_owned())
             .text("OSSAccessKeyId", access_id.to_owned())
+            .text("Signature", signature.to_owned())
             .text("success_action_status", "200")
             .text("callback", callback.to_owned())
             .part(
                 "file",
-                reqwest::multipart::Part::stream(body)
+                reqwest::multipart::Part::stream_with_length(body, size)
                     .file_name(name.to_owned())
                     .mime_str(mime_type(name))
                     .map_err(|e| AppError::Internal(format!("MIME 解析失败：{e}")))?,
@@ -491,7 +506,23 @@ impl Drive for Pan115 {
         };
         let status = response.status();
         let bytes = response.bytes().await?;
-        let value: Value = serde_json::from_slice(&bytes).map_err(|_| AppError::Api(format!("上传失败（HTTP {status}）")))?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            // OSS 自己的错误是 XML：<Code>…</Code><Message>…</Message>
+            let text = String::from_utf8_lossy(&bytes);
+            let raw: String = text.chars().take(800).collect();
+            eprintln!("[allpan] 115 上传到 OSS 失败（HTTP {status}）：{raw}");
+            let tag = |name: &str| {
+                let open = format!("<{name}>");
+                let start = text.find(&open)? + open.len();
+                let len = text[start..].find(&format!("</{name}>"))?;
+                Some(text[start..start + len].trim().to_owned()).filter(|s| !s.is_empty())
+            };
+            match (tag("Code"), tag("Message")) {
+                (Some(code), Some(message)) => AppError::Api(format!("上传失败（HTTP {status}，{code}：{message}）")),
+                (Some(code), None) => AppError::Api(format!("上传失败（HTTP {status}，{code}）")),
+                _ => AppError::Api(format!("上传失败（HTTP {status}）")),
+            }
+        })?;
         if value.get("state").and_then(Value::as_bool) == Some(false) {
             let message = value
                 .get("error")
@@ -1060,11 +1091,18 @@ struct Entry {
     pc: String,
     #[serde(default, rename = "t", deserialize_with = "super::lenient::opt_string")]
     ptime: Option<String>,
+    /// 只有文件有 sha1，文件夹没有
+    #[serde(default, rename = "sha", deserialize_with = "super::lenient::id")]
+    sha: String,
 }
 
 impl Entry {
-    /// fc=0 是文件，1 是文件夹；没有 fid 的按文件夹处理
+    /// 有 sha1 的一定是文件（刚上传的文件 fc 可能还没填对）；否则 fc=0 是文件，1 是文件夹，
+    /// 没有 fid 的按文件夹处理
     fn is_dir(&self) -> bool {
+        if !self.sha.is_empty() {
+            return false;
+        }
         if self.fid.is_empty() {
             return true;
         }

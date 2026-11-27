@@ -167,6 +167,8 @@ export function FileBrowser({ drive }: { drive: DriveAccount }) {
   const selection = useSelection(ids);
   const selectedFiles = files.filter((f) => selection.selected.has(f.fid));
   const single = selectedFiles.length === 1 ? selectedFiles[0] : null;
+  // 选中文件时左边按钮多，右边的筛选、排序要更宽才显示文字，先让给左边
+  const rightLabel = selectedFiles.length > 0 ? "hidden @5xl/toolbar:inline" : "hidden @2xl/toolbar:inline";
   // 预览期间文件被重命名时显示最新名称
   const previewFile = (preview && children.find((f) => f.fid === preview.fid)) ?? preview;
 
@@ -728,7 +730,7 @@ export function FileBrowser({ drive }: { drive: DriveAccount }) {
         </Breadcrumb>
       </PageHeader>
 
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b px-3">
+      <div className="@container/toolbar flex h-12 shrink-0 items-center gap-2 border-b px-3">
         <Tip
           label="返回上一级"
           keys={SHORTCUTS.goUp}
@@ -748,7 +750,7 @@ export function FileBrowser({ drive }: { drive: DriveAccount }) {
         <Separator orientation="vertical" className="data-[orientation=vertical]:h-4" />
         {selectedFiles.length > 0 ? (
           <>
-            <span className="inline-flex h-7 items-center gap-1.5 rounded-full bg-primary/10 pr-1 pl-2.5 text-xs font-medium text-primary animate-in fade-in-0 slide-in-from-left-1">
+            <span className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-primary/10 pr-1 pl-2.5 text-xs font-medium whitespace-nowrap text-primary animate-in fade-in-0 slide-in-from-left-1">
               <CheckCheck className="size-3.5" />
               已选 {selectedFiles.length} 项
               <button
@@ -761,53 +763,41 @@ export function FileBrowser({ drive }: { drive: DriveAccount }) {
                 <X className="size-3" />
               </button>
             </span>
-            <Button size="sm" onClick={() => download(selectedFiles)}>
-              <Download />
-              下载
-            </Button>
+            <ToolButton label="下载" icon={<Download />} variant="default" onClick={() => download(selectedFiles)} />
             {single && !search && (
-              <Button size="sm" variant="outline" onClick={() => openDialog({ type: "rename", file: single })}>
-                <Pencil />
-                重命名
-              </Button>
+              <ToolButton label="重命名" icon={<Pencil />} onClick={() => openDialog({ type: "rename", file: single })} />
             )}
             {selectedFiles.length > 1 && !search && (
-              <Button size="sm" variant="outline" onClick={() => openDialog({ type: "batchRename", files: selectedFiles })}>
-                <Pencil />
-                批量重命名
-              </Button>
+              <ToolButton
+                label="批量重命名"
+                icon={<Pencil />}
+                onClick={() => openDialog({ type: "batchRename", files: selectedFiles })}
+              />
             )}
             {!search && (
               <>
-                <Button
-                  size="sm"
-                  variant="outline"
+                <ToolButton
+                  label="移动"
+                  icon={<FolderInput />}
                   onClick={() => openDialog({ type: "transfer", mode: "move", files: selectedFiles })}
-                >
-                  <FolderInput />
-                  移动
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
+                />
+                <ToolButton
+                  label="复制"
+                  icon={<Copy />}
                   onClick={() => openDialog({ type: "transfer", mode: "copy", files: selectedFiles })}
-                >
-                  <Copy />
-                  复制
-                </Button>
+                />
               </>
             )}
-            <Button size="sm" variant="outline" onClick={() => openShare(selectedFiles)}>
-              <Share2 />
-              分享
-            </Button>
-            <Button size="sm" variant="destructive" onClick={() => requestDelete(selectedFiles)}>
-              <Trash2 />
-              删除
-            </Button>
+            <ToolButton label="分享" icon={<Share2 />} onClick={() => openShare(selectedFiles)} />
+            <ToolButton
+              label="删除"
+              icon={<Trash2 />}
+              variant="destructive"
+              onClick={() => requestDelete(selectedFiles)}
+            />
           </>
         ) : search ? (
-          <span className="text-xs text-muted-foreground">
+          <span className="min-w-0 truncate text-xs text-muted-foreground">
             全盘搜索结果，最多显示 100 条；按 Esc 返回「{current.name}」
           </span>
         ) : (
@@ -828,12 +818,23 @@ export function FileBrowser({ drive }: { drive: DriveAccount }) {
           </>
         )}
 
-        <div className="ml-auto flex items-center gap-1">
-          <span className="mr-1 text-xs text-muted-foreground">{files.length} 项</span>
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          <span className="mr-1 hidden text-xs whitespace-nowrap text-muted-foreground @3xl/toolbar:inline">
+            {files.length} 项
+          </span>
           <DropdownMenu>
-            <DropdownMenuTrigger render={<Button size="sm" variant={typeFilter === "all" ? "ghost" : "secondary"} />}>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  size="sm"
+                  variant={typeFilter === "all" ? "ghost" : "secondary"}
+                  title={`类型：${typeLabel}`}
+                  aria-label={`类型：${typeLabel}`}
+                />
+              }
+            >
               <ListFilter />
-              {typeLabel}
+              <span className={rightLabel}>{typeLabel}</span>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-32">
               <DropdownMenuRadioGroup
@@ -854,9 +855,18 @@ export function FileBrowser({ drive }: { drive: DriveAccount }) {
             </DropdownMenuContent>
           </DropdownMenu>
           <DropdownMenu>
-            <DropdownMenuTrigger render={<Button size="sm" variant="ghost" />}>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  title={`排序：${SORT_LABELS[sort.key]}`}
+                  aria-label={`排序：${SORT_LABELS[sort.key]}`}
+                />
+              }
+            >
               <ArrowUpDown />
-              {SORT_LABELS[sort.key]}
+              <span className={rightLabel}>{SORT_LABELS[sort.key]}</span>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-36">
               <DropdownMenuRadioGroup
@@ -1073,6 +1083,26 @@ function Tip({
         </span>
       </TooltipContent>
     </Tooltip>
+  );
+}
+
+/** 选中文件时的工具栏按钮：工具栏够宽才显示文字，窄了只留图标，悬停看名称 */
+function ToolButton({
+  label,
+  icon,
+  variant = "outline",
+  onClick,
+}: {
+  label: string;
+  icon: ReactNode;
+  variant?: "default" | "outline" | "destructive";
+  onClick: () => void;
+}) {
+  return (
+    <Tip label={label} render={<Button size="sm" variant={variant} aria-label={label} onClick={onClick} />}>
+      {icon}
+      <span className="hidden @4xl/toolbar:inline">{label}</span>
+    </Tip>
   );
 }
 

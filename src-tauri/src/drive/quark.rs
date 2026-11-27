@@ -214,6 +214,15 @@ impl Quark {
         }
     }
 
+    /// POST 后如果回了 task_id 就等任务完成；data 可能是 null 或不带 task_id（同步完成）
+    async fn post_task(&self, path: &str, body: Value) -> Result<()> {
+        let data: Value = self.post_json(path, body).await?;
+        if let Some(id) = data.get("task_id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            self.wait_task(id).await?;
+        }
+        Ok(())
+    }
+
     /// 异步任务接口（转存、移动、删除）提交后等它完成；调用方只需要知道提交成功
     async fn run_task(&self, builder: reqwest::RequestBuilder) -> Result<()> {
         let data: TaskRef = self.call(builder).await?;
@@ -269,6 +278,7 @@ impl Drive for Quark {
         let builder = self
             .http
             .post(self.url("/1/clouddrive/file/rename"))
+            .query(&self.site.pr_fr)
             .query(&UC_PARAM)
             .json(&json!({ "fid": fid, "file_name": name }));
         self.call::<Value>(builder).await?;
@@ -282,6 +292,7 @@ impl Drive for Quark {
         let builder = self
             .http
             .post(self.url("/1/clouddrive/file/delete"))
+            .query(&self.site.pr_fr)
             .query(&UC_PARAM)
             .json(&json!({
                 "action_type": 2,
@@ -310,6 +321,7 @@ impl Drive for Quark {
         let builder = self
             .http
             .post(self.url("/1/clouddrive/file/move"))
+            .query(&self.site.pr_fr)
             .query(&UC_PARAM)
             .json(&json!({
             "action_type": 1,
@@ -326,13 +338,22 @@ impl Drive for Quark {
         Err(AppError::Unsupported("该网盘的复制"))
     }
 
+    /// 回收站：网页端用的是 recycle/*（条目 ID 是 record_id）；旧的 trash/* 在 UC 上会回
+    /// 14001（api not correct）。先走 recycle，接口不存在才退回 trash
     async fn list_trash(&self) -> Result<Vec<DriveFile>> {
-        let items = self
-            .list_page::<TrashEntry>(
-                "/1/clouddrive/file/trash/list",
-                vec![("_fetch_total", "1".to_owned()), ("_sort", "delete_at:desc".to_owned())],
-            )
-            .await?;
+        let items = match self
+            .list_page::<TrashEntry>("/1/clouddrive/file/recycle/list", vec![("_fetch_total", "1".to_owned())])
+            .await
+        {
+            Err(e) if api_missing(&e) => {
+                self.list_page::<TrashEntry>(
+                    "/1/clouddrive/file/trash/list",
+                    vec![("_fetch_total", "1".to_owned()), ("_sort", "delete_at:desc".to_owned())],
+                )
+                .await?
+            }
+            other => other?,
+        };
         Ok(items.into_iter().map(TrashEntry::into_file).collect())
     }
 
@@ -341,26 +362,44 @@ impl Drive for Quark {
         if fids.is_empty() {
             return Ok(());
         }
-        self.post_json::<Value>(
-            "/1/clouddrive/file/trash/recover",
-            json!({ "trash_fids": fids, "action": "recover" }),
-        )
-        .await?;
-        Ok(())
+        match self.post_task("/1/clouddrive/file/recycle/restore", json!({ "select_mode": 2, "record_list": fids })).await {
+            Err(e) if api_missing(&e) => {
+                self.post_task("/1/clouddrive/file/trash/recover", json!({ "trash_fids": fids, "action": "recover" }))
+                    .await
+            }
+            other => other,
+        }
     }
 
     async fn delete_forever(&self, fids: &[String]) -> Result<()> {
         if fids.is_empty() {
             return Ok(());
         }
-        self.post_json::<Value>("/1/clouddrive/file/trash/delete", json!({ "trash_fids": fids }))
-            .await?;
-        Ok(())
+        match self.post_task("/1/clouddrive/file/recycle/remove", json!({ "select_mode": 2, "record_list": fids })).await {
+            Err(e) if api_missing(&e) => {
+                self.post_task("/1/clouddrive/file/trash/delete", json!({ "trash_fids": fids })).await
+            }
+            other => other,
+        }
     }
 
+    /// recycle 没有单独的清空接口，列出全部后彻底删除
     async fn empty_trash(&self) -> Result<()> {
-        self.post_json::<Value>("/1/clouddrive/file/trash/clean", json!({})).await?;
-        Ok(())
+        let listed = self
+            .list_page::<TrashEntry>("/1/clouddrive/file/recycle/list", vec![("_fetch_total", "1".to_owned())])
+            .await;
+        match listed {
+            Err(e) if api_missing(&e) => self.post_task("/1/clouddrive/file/trash/clean", json!({})).await,
+            Err(e) => Err(e),
+            Ok(items) => {
+                let ids: Vec<String> = items.into_iter().map(|item| item.into_file().fid).collect();
+                for chunk in ids.chunks(PAGE_SIZE) {
+                    self.post_task("/1/clouddrive/file/recycle/remove", json!({ "select_mode": 2, "record_list": chunk }))
+                        .await?;
+                }
+                Ok(())
+            }
+        }
     }
 
     async fn open_share(&self, share_id: &str, password: Option<&str>) -> Result<OpenedShare> {
@@ -864,30 +903,46 @@ impl<T> Default for ListPage<T> {
 
 /// 回收站条目：fid 是 `_id`（恢复/彻底删除都用它）
 #[derive(Deserialize)]
+/// recycle/list 的条目用 record_id，旧的 trash/list 用 _id；两种都可能同时带 fid，
+/// 所以分开收，不用 serde 别名（同时出现会报重复字段）
 struct TrashEntry {
+    #[serde(default)]
+    record_id: String,
     #[serde(default, rename = "_id")]
     id: String,
-    #[serde(default, rename = "file_name")]
+    #[serde(default)]
+    fid: String,
+    #[serde(default)]
     file_name: String,
     #[serde(default)]
     size: u64,
     #[serde(default, deserialize_with = "deserialize_bool")]
     dir: bool,
-    #[serde(default, rename = "delete_at")]
+    #[serde(default)]
     delete_at: Option<i64>,
+    #[serde(default)]
+    deleted_at: Option<i64>,
+    #[serde(default)]
+    updated_at: Option<i64>,
 }
 
 impl TrashEntry {
     fn into_file(self) -> DriveFile {
-        let name = if self.file_name.is_empty() { self.id.clone() } else { self.file_name };
+        let fid = [self.record_id, self.id, self.fid].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
+        let name = if self.file_name.is_empty() { fid.clone() } else { self.file_name };
         DriveFile {
-            fid: self.id,
+            fid,
             name,
             is_dir: self.dir,
             size: (!self.dir).then_some(self.size),
-            time: self.delete_at.and_then(format_unix),
+            time: self.deleted_at.or(self.delete_at).or(self.updated_at).and_then(format_unix),
         }
     }
+}
+
+/// 接口路径不存在时服务端回 code 14001（Bad Parameter: [api not correct]）
+fn api_missing(e: &AppError) -> bool {
+    matches!(e, AppError::Api(message) if message.ends_with("（code 14001）"))
 }
 
 #[derive(Deserialize)]
