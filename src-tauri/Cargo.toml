@@ -1,0 +1,81 @@
+[package]
+name = "allpan"
+version = "0.1.0"
+description = "AllPan - unified cloud drive client"
+authors = ["you"]
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "allpan_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "fs", "io-util", "macros", "time", "net"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+bytes = "1"
+reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
+async-trait = "0.1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# 阿里云盘网页接口的设备签名（secp256k1）
+k256 = { version = "0.13", features = ["ecdsa"] }
+sha2 = "0.10"
+hex = "0.4"
+getrandom = "0.3"
+# 阿里云盘扫码登录：解码 bizExt、生成二维码 SVG
+base64 = "0.22"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# 阿里云盘上传：整文件 SHA-1 用于秒传，proof_code 需要 MD5
+sha1 = "0.10"
+# 迅雷上传的 S3 V4 签名（HMAC-SHA256）
+hmac = "0.12"
+md-5 = "0.10"
+crc32fast = "1"
+# 115 电脑端下载接口的 RSA"签名"（modPow）
+num-bigint = "0.4"
+# 蓝奏云接口的时间戳签名（AES-ECB）
+aes = "0.8"
+tauri-plugin-dialog = "2"
+# 传输完成 / 失败时的系统通知
+tauri-plugin-notification = "2"
+# 预览协议解析 URL 里的 driveId / fid
+percent-encoding = "2"
+# WebDAV 的 PROPFIND 返回 XML
+quick-xml = "0.37"
+# 移动云盘分享接口的响应可能是 gzip
+flate2 = "1"
+# 经典蓝奏云没有接口，只能从分享页脚本里抠参数
+regex = "1"
+
+# 凭据存进系统凭据管理器，各平台需要显式启用后端，否则会退回到内存里的 mock 存储
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["linux-native-sync-persistent", "crypto-rust"] }
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

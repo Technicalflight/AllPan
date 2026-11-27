@@ -1,0 +1,4 @@
+# Tauri 的 cdylib 导出符号超过 65535，MinGW ld 会报 "export ordinal too large"，
+# 因此本项目在 Windows 上固定使用 MSVC 工具链（需要 VS Build Tools + Windows SDK）。
+[toolchain]
+channel = "stable-x86_64-pc-windows-msvc"

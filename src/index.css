@@ -1,0 +1,401 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/geist";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+    --font-heading: var(--font-sans);
+    --font-sans: 'Geist Variable', "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    --color-sidebar-ring: var(--sidebar-ring);
+    --color-sidebar-border: var(--sidebar-border);
+    --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+    --color-sidebar-accent: var(--sidebar-accent);
+    --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+    --color-sidebar-primary: var(--sidebar-primary);
+    --color-sidebar-foreground: var(--sidebar-foreground);
+    --color-sidebar: var(--sidebar);
+    --color-chart-5: var(--chart-5);
+    --color-chart-4: var(--chart-4);
+    --color-chart-3: var(--chart-3);
+    --color-chart-2: var(--chart-2);
+    --color-chart-1: var(--chart-1);
+    --color-ring: var(--ring);
+    --color-input: var(--input);
+    --color-border: var(--border);
+    --color-success: var(--success);
+    --color-destructive: var(--destructive);
+    --color-accent-foreground: var(--accent-foreground);
+    --color-accent: var(--accent);
+    --color-muted-foreground: var(--muted-foreground);
+    --color-muted: var(--muted);
+    --color-secondary-foreground: var(--secondary-foreground);
+    --color-secondary: var(--secondary);
+    --color-primary-foreground: var(--primary-foreground);
+    --color-primary: var(--primary);
+    --color-popover-foreground: var(--popover-foreground);
+    --color-popover: var(--popover);
+    --color-card-foreground: var(--card-foreground);
+    --color-card: var(--card);
+    --color-foreground: var(--foreground);
+    --color-background: var(--background);
+    --radius-sm: calc(var(--radius) * 0.6);
+    --radius-md: calc(var(--radius) * 0.8);
+    --radius-lg: var(--radius);
+    --radius-xl: calc(var(--radius) * 1.4);
+    --radius-2xl: calc(var(--radius) * 1.8);
+    --radius-3xl: calc(var(--radius) * 2.2);
+    --radius-4xl: calc(var(--radius) * 2.6);
+    /* 卡片的静止 / 悬停两档阴影，深色模式下由 --shadow-color 调淡 */
+    --shadow-soft: 0 1px 2px var(--shadow-color), 0 1px 3px -1px var(--shadow-color);
+    --shadow-lift: 0 6px 16px -4px var(--shadow-color), 0 2px 6px -2px var(--shadow-color);
+}
+
+/* 中性色带一点冷调（hue 264），主色为蓝 */
+:root {
+    /* 自绘标题栏高度，侧边栏 / 右侧面板据此让出顶部空间 */
+    --titlebar-height: 2.5rem;
+    --shadow-color: oklch(0.25 0.02 264 / 0.08);
+    --background: oklch(1 0 0);
+    --foreground: oklch(0.2 0.012 264);
+    --card: oklch(1 0 0);
+    --card-foreground: oklch(0.2 0.012 264);
+    --popover: oklch(1 0 0);
+    --popover-foreground: oklch(0.2 0.012 264);
+    --primary: oklch(0.56 0.2 260);
+    --primary-foreground: oklch(0.985 0.003 260);
+    --secondary: oklch(0.965 0.004 264);
+    --secondary-foreground: oklch(0.24 0.012 264);
+    --muted: oklch(0.965 0.004 264);
+    --muted-foreground: oklch(0.54 0.014 264);
+    --accent: oklch(0.955 0.012 260);
+    --accent-foreground: oklch(0.24 0.02 264);
+    --success: oklch(0.62 0.15 155);
+    --destructive: oklch(0.577 0.215 27.325);
+    --border: oklch(0.918 0.005 264);
+    --input: oklch(0.9 0.006 264);
+    --ring: oklch(0.64 0.16 260);
+    --chart-1: oklch(0.56 0.2 260);
+    --chart-2: oklch(0.62 0.15 155);
+    --chart-3: oklch(0.7 0.16 70);
+    --chart-4: oklch(0.6 0.2 300);
+    --chart-5: oklch(0.6 0.2 25);
+    --radius: 0.625rem;
+    --sidebar: oklch(0.978 0.004 264);
+    --sidebar-foreground: oklch(0.26 0.012 264);
+    --sidebar-primary: oklch(0.56 0.2 260);
+    --sidebar-primary-foreground: oklch(0.985 0.003 260);
+    --sidebar-accent: oklch(0.935 0.007 264);
+    --sidebar-accent-foreground: oklch(0.2 0.012 264);
+    --sidebar-border: oklch(0.918 0.005 264);
+    --sidebar-ring: oklch(0.64 0.16 260);
+}
+
+.dark {
+    color-scheme: dark;
+    --shadow-color: oklch(0 0 0 / 0.35);
+    --background: oklch(0.175 0.008 264);
+    --foreground: oklch(0.96 0.004 264);
+    --card: oklch(0.21 0.009 264);
+    --card-foreground: oklch(0.96 0.004 264);
+    --popover: oklch(0.22 0.01 264);
+    --popover-foreground: oklch(0.96 0.004 264);
+    --primary: oklch(0.64 0.18 260);
+    --primary-foreground: oklch(0.99 0 0);
+    --secondary: oklch(0.26 0.01 264);
+    --secondary-foreground: oklch(0.96 0.004 264);
+    --muted: oklch(0.25 0.01 264);
+    --muted-foreground: oklch(0.7 0.012 264);
+    --accent: oklch(0.27 0.02 260);
+    --accent-foreground: oklch(0.96 0.004 264);
+    --success: oklch(0.7 0.15 155);
+    --destructive: oklch(0.68 0.19 22.216);
+    --border: oklch(1 0 0 / 9%);
+    --input: oklch(1 0 0 / 14%);
+    --ring: oklch(0.6 0.16 260);
+    --chart-1: oklch(0.64 0.18 260);
+    --chart-2: oklch(0.7 0.15 155);
+    --chart-3: oklch(0.76 0.15 70);
+    --chart-4: oklch(0.66 0.19 300);
+    --chart-5: oklch(0.66 0.19 25);
+    --sidebar: oklch(0.155 0.008 264);
+    --sidebar-foreground: oklch(0.9 0.006 264);
+    --sidebar-primary: oklch(0.64 0.18 260);
+    --sidebar-primary-foreground: oklch(0.99 0 0);
+    --sidebar-accent: oklch(0.24 0.01 264);
+    --sidebar-accent-foreground: oklch(0.97 0.004 264);
+    --sidebar-border: oklch(1 0 0 / 8%);
+    --sidebar-ring: oklch(0.6 0.16 260);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+  }
+  html {
+    @apply font-sans;
+  }
+  ::selection {
+    background: color-mix(in oklch, var(--primary) 24%, transparent);
+  }
+  /* 全局隐藏滚动条，滚轮、触控板和键盘照常滚动 */
+  * {
+    scrollbar-width: none;
+  }
+  ::-webkit-scrollbar {
+    display: none;
+  }
+  /* ScrollArea 自绘的滚动条也一并隐藏 */
+  [data-slot="scroll-area-scrollbar"] {
+    display: none;
+  }
+  /* Edge/WebView2 密码框自带的"显示密码"眼睛和输入框清除按钮，改用自绘的 */
+  input::-ms-reveal,
+  input::-ms-clear {
+    display: none;
+  }
+  /* 浏览器自动填充会把输入框刷成浅黄/浅蓝底，改回主题色 */
+  input:-webkit-autofill {
+    -webkit-text-fill-color: var(--foreground);
+    transition: background-color 9999s ease-out;
+  }
+  /* 图片默认可以拖出浏览器的拖拽缩略图 */
+  img {
+    -webkit-user-drag: none;
+  }
+}
+
+/* ---------- 动效 ---------- */
+
+/* 列表项、卡片出现：轻微上浮淡入；--i 是序号，前 12 项错开出现，后面的不再等 */
+@keyframes allpan-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+.motion-enter {
+  animation: allpan-enter 240ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation-delay: calc(min(var(--i, 0), 12) * 16ms);
+}
+
+/* 图标弹出：完成勾、徽标数字变化 */
+@keyframes allpan-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+}
+.motion-pop {
+  animation: allpan-pop 360ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+/* 空状态图标缓慢浮动 */
+@keyframes allpan-float {
+  50% {
+    transform: translateY(-4px);
+  }
+}
+.motion-float {
+  animation: allpan-float 3.6s ease-in-out infinite;
+}
+
+/* 传输中的进度条：一道高光从左扫到右 */
+@keyframes allpan-shimmer {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+.progress-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, oklch(1 0 0 / 0.45), transparent);
+  animation: allpan-shimmer 1.6s ease-in-out infinite;
+}
+
+/* 排队、校验中的进度条：斜纹滚动，和真正在传的区分开 */
+@keyframes allpan-stripes {
+  to {
+    background-position: 1rem 0;
+  }
+}
+.progress-stripes {
+  background-image: linear-gradient(
+    45deg,
+    oklch(1 0 0 / 0.22) 25%,
+    transparent 25% 50%,
+    oklch(1 0 0 / 0.22) 50% 75%,
+    transparent 75%
+  );
+  background-size: 1rem 1rem;
+  animation: allpan-stripes 0.9s linear infinite;
+}
+
+/* 骨架屏：一道浅色光扫过，比整体闪烁柔和 */
+@keyframes allpan-skeleton {
+  to {
+    background-position: -200% 0;
+  }
+}
+.skeleton-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--muted) 0%,
+    color-mix(in oklch, var(--muted), var(--foreground) 6%) 50%,
+    var(--muted) 100%
+  );
+  background-size: 200% 100%;
+  animation: allpan-skeleton 1.4s ease-in-out infinite;
+}
+
+/* ---------- 插画（components/common/illustrations.tsx） ---------- */
+
+/* SVG 元素默认以画布左上角为变换原点，这里改成以自身为中心 */
+[class*="illus-"] {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+/* 小云上下浮动，地上的影子跟着缩放 */
+@keyframes illus-float {
+  50% {
+    transform: translateY(-5px);
+  }
+}
+.illus-float {
+  animation: illus-float 3.2s ease-in-out infinite;
+}
+@keyframes illus-shadow {
+  50% {
+    transform: scaleX(0.86);
+    opacity: 0.6;
+  }
+}
+.illus-shadow {
+  animation: illus-shadow 3.2s ease-in-out infinite;
+}
+
+/* 眨眼：大部分时间睁着，偶尔闭一下 */
+@keyframes illus-blink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.1);
+  }
+}
+.illus-blink {
+  animation: illus-blink 4.5s ease-in-out infinite;
+}
+
+/* 星星闪烁 */
+@keyframes illus-twinkle {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.75) rotate(0deg);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1) rotate(20deg);
+  }
+}
+.illus-twinkle {
+  animation: illus-twinkle 2.4s ease-in-out infinite;
+}
+
+/* 雨滴、筛选漏斗上方的小方块往下落 */
+@keyframes illus-rain {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  30% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+.illus-rain {
+  animation: illus-rain 1.6s ease-in infinite;
+}
+
+/* 闪电忽明忽暗 */
+@keyframes illus-flash {
+  0%,
+  40%,
+  100% {
+    opacity: 1;
+  }
+  45%,
+  55% {
+    opacity: 0.25;
+  }
+}
+.illus-flash {
+  animation: illus-flash 2.2s steps(1, end) infinite;
+}
+
+/* 放大镜左右晃 */
+@keyframes illus-swing {
+  0%,
+  100% {
+    transform: rotate(-8deg);
+  }
+  50% {
+    transform: rotate(8deg) translateX(-4px);
+  }
+}
+.illus-swing {
+  transform-origin: 70% 80%;
+  animation: illus-swing 2.8s ease-in-out infinite;
+}
+
+/* 打盹的 Z 往右上飘走 */
+@keyframes illus-zz {
+  0% {
+    opacity: 0;
+    transform: translate(-4px, 6px) scale(0.7);
+  }
+  30% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(6px, -10px) scale(1.1);
+  }
+}
+.illus-zz {
+  animation: illus-zz 2.7s ease-out infinite;
+}
+
+/* 系统开了「减少动态效果」时一律关掉动画和过渡 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.01ms !important;
+  }
+  .progress-shimmer::after {
+    display: none;
+  }
+}
