@@ -202,6 +202,34 @@ export const DRIVE_KINDS: Record<DriveKind, DriveKindMeta> = {
       },
     ],
   },
+  dropbox: {
+    kind: "dropbox",
+    label: "Dropbox",
+    rootFid: "root",
+    defaultTotal: 2 * GB,
+    fields: [
+      {
+        key: "refreshToken",
+        label: "Refresh Token",
+        secret: true,
+        help: "用「授权登录」即可（需系统代理可达 Dropbox）；手动粘贴令牌适合高级用户",
+      },
+    ],
+  },
+  box: {
+    kind: "box",
+    label: "Box",
+    rootFid: "0",
+    defaultTotal: 10 * GB,
+    fields: [
+      {
+        key: "refreshToken",
+        label: "Refresh Token",
+        secret: true,
+        help: "用「授权登录」即可（需系统代理可达 Box）；手动粘贴令牌适合高级用户",
+      },
+    ],
+  },
   webdav: {
     kind: "webdav",
     label: "WebDAV",

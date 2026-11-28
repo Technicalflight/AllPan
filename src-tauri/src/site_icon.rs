@@ -51,6 +51,8 @@ fn homepage(kind: DriveKind) -> Option<&'static str> {
         DriveKind::Guangya => "https://www.guangyapan.com/",
         DriveKind::Tianyi => "https://cloud.189.cn/",
         DriveKind::Onedrive => "https://onedrive.live.com/",
+        DriveKind::Dropbox => "https://www.dropbox.com/",
+        DriveKind::Box => "https://www.box.com/",
         DriveKind::Gdrive => "https://drive.google.com/",
         DriveKind::Webdav | DriveKind::Local => return None,
     })

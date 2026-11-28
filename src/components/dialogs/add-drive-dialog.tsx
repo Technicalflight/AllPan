@@ -25,7 +25,7 @@ const QR_KINDS: ReadonlySet<DriveKind> = new Set(["alipan", "pan115", "baidu", "
 const SMS_KINDS: ReadonlySet<DriveKind> = new Set(["xunlei", "guangya", "pan123", "tianyi"]);
 
 /** 走浏览器 OAuth 授权登录的网盘 */
-const OAUTH_KINDS: ReadonlySet<DriveKind> = new Set(["onedrive", "gdrive"]);
+const OAUTH_KINDS: ReadonlySet<DriveKind> = new Set(["onedrive", "gdrive", "dropbox", "box"]);
 
 /** 本地磁盘后端不支持添加，不放进选择列表 */
 const PICKABLE_KINDS = DRIVE_KIND_LIST.filter((m) => m.kind !== "local");

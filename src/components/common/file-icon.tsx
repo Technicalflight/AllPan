@@ -120,6 +120,8 @@ const DRIVE_TINT: Record<DriveKind, string> = {
   tianyi: "from-cyan-500 to-blue-600",
   onedrive: "from-blue-400 to-sky-600",
   gdrive: "from-green-400 to-yellow-500",
+  dropbox: "from-blue-400 to-indigo-500",
+  box: "from-sky-400 to-blue-600",
   webdav: "from-emerald-400 to-teal-600",
   local: "from-slate-400 to-slate-600",
 };

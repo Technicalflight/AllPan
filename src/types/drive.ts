@@ -8,7 +8,7 @@ export interface DriveFile {
   time: string | null;
 }
 
-export type DriveKind = "alipan" | "baidu" | "pan115" | "pan123" | "quark" | "uc" | "lanzou" | "lanzouclassic" | "xunlei" | "c139" | "guangya" | "tianyi" | "onedrive" | "gdrive" | "webdav" | "local";
+export type DriveKind = "alipan" | "baidu" | "pan115" | "pan123" | "quark" | "uc" | "lanzou" | "lanzouclassic" | "xunlei" | "c139" | "guangya" | "tianyi" | "onedrive" | "gdrive" | "dropbox" | "box" | "webdav" | "local";
 
 export interface DriveAccount {
   id: string;

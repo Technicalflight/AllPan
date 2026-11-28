@@ -1,12 +1,13 @@
-//! OneDrive / Google Drive 的 OAuth 登录。
+//! OneDrive / Google Drive / Dropbox 的 OAuth 登录。
 //!
 //! 官网登录是浏览器授权，桌面端用本地回环回调承接（rclone 同款流程）：
 //! 启动 127.0.0.1:53682 的回调服务 → 打开系统浏览器访问授权页 →
 //! 用户登录后浏览器跳回本机 → 用 code 换 refresh token 交给账号管理。
 //!
 //! client_id/secret 用开源客户端共用的公共应用凭据（rclone/AlistGo 的，
-//! 属于公开发布的客户端凭据）；这两个应用只对 http://127.0.0.1:53682/
-//! 的回环回调放行，端口固定不可改。绑定失败多半是端口被占用（如 rclone 正在跑）。
+//! 属于公开发布的客户端凭据）；这些应用只对本地回环回调放行，端口固定不可改。
+//! 注意 Dropbox 的注册回调域是 `http://localhost:53682/`（其余是 127.0.0.1），
+//! 必须按各应用的注册原样回传。绑定失败多半是端口被占用（如 rclone 正在跑）。
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -23,10 +24,19 @@ const ONEDRIVE_CLIENT_SECRET: &str = "qtyfaBBYA403=unZUP40~_#";
 /// rclone 与 AlistGo 共用的公共 Google 应用
 const GOOGLE_CLIENT_ID: &str = "202264815644.apps.googleusercontent.com";
 const GOOGLE_CLIENT_SECRET: &str = "X4Z3ca8xfWDb1Voo-F9a7ZxJ";
+/// rclone 公共 Dropbox 应用
+const DROPBOX_CLIENT_ID: &str = "5jcck7diasz0rqy";
+const DROPBOX_CLIENT_SECRET: &str = "1n9m04y2zx7bf26";
+/// rclone 公共 Box 应用
+const BOX_CLIENT_ID: &str = "d0374ba6pgmaguie02ge15sv1mllndho";
+const BOX_CLIENT_SECRET: &str = "grWXGU7zW6034GI54GuswaDQdE30QOfn";
 /// 回调端口是 OAuth 应用注册时写死的，换端口会被服务端拒绝
 const REDIRECT_URI: &str = "http://127.0.0.1:53682/";
+/// Dropbox 的注册回调域用的是 localhost 字面量（其余应用用 127.0.0.1）
+const REDIRECT_URI_LOCALHOST: &str = "http://localhost:53682/";
 /// 授权链接里要百分号编码后的写法
 const REDIRECT_URI_ENCODED: &str = "http%3A%2F%2F127.0.0.1%3A53682%2F";
+const REDIRECT_URI_LOCALHOST_ENCODED: &str = "http%3A%2F%2Flocalhost%3A53682%2F";
 const CALLBACK_PORT: u16 = 53682;
 /// 等用户在浏览器完成登录的时限；授权页里输密码慢是常态，给足 5 分钟
 const WAIT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -35,9 +45,15 @@ const ONEDRIVE_AUTHORIZE: &str = "https://login.microsoftonline.com/common/oauth
 const ONEDRIVE_TOKEN: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
 const GOOGLE_AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
+const DROPBOX_AUTHORIZE: &str = "https://www.dropbox.com/oauth2/authorize";
+const DROPBOX_TOKEN: &str = "https://api.dropboxapi.com/oauth2/token";
+const BOX_AUTHORIZE: &str = "https://account.box.com/api/oauth2/authorize";
+const BOX_TOKEN: &str = "https://api.box.com/oauth2/token";
 /// Files.ReadWrite 覆盖读写；offline_access 才会返回 refresh token
 const ONEDRIVE_SCOPE: &str = "offline_access Files.Read Files.ReadWrite Files.Read.All Files.ReadWrite.All Sites.Read.All";
 const GOOGLE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
+/// token_access_type=offline 才会返回 refresh token
+const DROPBOX_EXTRA: &str = "&token_access_type=offline";
 
 /// 一次 OAuth 会话的结果；start 时置 None，回调完成后写入（凭据键值表的 JSON）
 type SessionResult = std::result::Result<Value, String>;
@@ -48,9 +64,11 @@ static SESSIONS: Mutex<BTreeMap<&'static str, (u64, Option<SessionResult>)>> = M
 
 fn provider(kind: DriveKind) -> Result<(&'static str, &'static str)> {
     match kind {
-        DriveKind::Onedrive | DriveKind::Gdrive => Ok(match kind {
+        DriveKind::Onedrive | DriveKind::Gdrive | DriveKind::Dropbox | DriveKind::Box => Ok(match kind {
             DriveKind::Onedrive => ("onedrive", "Microsoft 账号"),
-            _ => ("gdrive", "Google 账号"),
+            DriveKind::Gdrive => ("gdrive", "Google 账号"),
+            DriveKind::Dropbox => ("dropbox", "Dropbox 账号"),
+            _ => ("box", "Box 账号"),
         }),
         _ => Err(AppError::Unsupported("该网盘的 OAuth 登录")),
     }
@@ -59,6 +77,8 @@ fn provider(kind: DriveKind) -> Result<(&'static str, &'static str)> {
 fn client(kind: DriveKind) -> (&'static str, &'static str) {
     match kind {
         DriveKind::Gdrive => (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET),
+        DriveKind::Dropbox => (DROPBOX_CLIENT_ID, DROPBOX_CLIENT_SECRET),
+        DriveKind::Box => (BOX_CLIENT_ID, BOX_CLIENT_SECRET),
         _ => (ONEDRIVE_CLIENT_ID, ONEDRIVE_CLIENT_SECRET),
     }
 }
@@ -66,7 +86,24 @@ fn client(kind: DriveKind) -> (&'static str, &'static str) {
 fn token_url(kind: DriveKind) -> &'static str {
     match kind {
         DriveKind::Gdrive => GOOGLE_TOKEN,
+        DriveKind::Dropbox => DROPBOX_TOKEN,
+        DriveKind::Box => BOX_TOKEN,
         _ => ONEDRIVE_TOKEN,
+    }
+}
+
+/// 各应用注册的回调原样串：Dropbox 用 localhost 字面量，其余用 127.0.0.1
+fn redirect_uri(kind: DriveKind) -> &'static str {
+    match kind {
+        DriveKind::Dropbox => REDIRECT_URI_LOCALHOST,
+        _ => REDIRECT_URI,
+    }
+}
+
+fn redirect_uri_encoded(kind: DriveKind) -> &'static str {
+    match kind {
+        DriveKind::Dropbox => REDIRECT_URI_LOCALHOST_ENCODED,
+        _ => REDIRECT_URI_ENCODED,
     }
 }
 
@@ -77,6 +114,10 @@ fn authorize_url(kind: DriveKind, state: &str) -> String {
         DriveKind::Gdrive => format!(
             "{GOOGLE_AUTHORIZE}?client_id={client_id}&redirect_uri={REDIRECT_URI_ENCODED}&response_type=code\
              &scope={GOOGLE_SCOPE}&access_type=offline&prompt=consent&state={state}"
+        ),
+        DriveKind::Dropbox => format!(
+            "{DROPBOX_AUTHORIZE}?client_id={client_id}&redirect_uri={REDIRECT_URI_LOCALHOST_ENCODED}&response_type=code\
+             {DROPBOX_EXTRA}&state={state}"
         ),
         _ => format!(
             "{ONEDRIVE_AUTHORIZE}?client_id={client_id}&redirect_uri={REDIRECT_URI_ENCODED}&response_type=code\
@@ -262,7 +303,7 @@ async fn exchange_code(kind: DriveKind, code: &str) -> std::result::Result<Token
             ("client_secret", client_secret),
             ("code", code),
             ("grant_type", "authorization_code"),
-            ("redirect_uri", REDIRECT_URI),
+            ("redirect_uri", redirect_uri(kind)),
         ])
         .timeout(Duration::from_secs(30))
         .send()

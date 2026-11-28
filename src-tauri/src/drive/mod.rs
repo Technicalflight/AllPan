@@ -2,6 +2,8 @@ mod alipan;
 pub mod alipan_qr;
 mod baidu;
 mod c139;
+mod box_drive;
+mod dropbox;
 mod google;
 mod guangya;
 mod lanzou;
@@ -50,6 +52,10 @@ pub enum DriveKind {
     Tianyi,
     /// OneDrive（Microsoft Graph，浏览器 OAuth 授权登录）
     Onedrive,
+    /// Dropbox（REST v2，浏览器 OAuth 授权登录）
+    Dropbox,
+    /// Box（REST v2，浏览器 OAuth 授权登录）
+    Box,
     /// Google Drive（浏览器 OAuth 授权登录）
     Gdrive,
     Webdav,
@@ -72,6 +78,8 @@ impl DriveKind {
             Self::Guangya => "guangya",
             Self::Tianyi => "tianyi",
             Self::Onedrive => "onedrive",
+            Self::Dropbox => "dropbox",
+            Self::Box => "box",
             Self::Gdrive => "gdrive",
             Self::Webdav => "webdav",
             Self::Local => "local",
@@ -93,6 +101,8 @@ impl DriveKind {
             Self::Guangya => "光鸭云盘",
             Self::Tianyi => "天翼云盘",
             Self::Onedrive => "OneDrive",
+            Self::Dropbox => "Dropbox",
+            Self::Box => "Box",
             Self::Gdrive => "Google Drive",
             Self::Webdav => "WebDAV",
             Self::Local => "本地磁盘",
@@ -115,6 +125,8 @@ impl DriveKind {
             Self::Guangya => "root",
             Self::Tianyi => "-11",
             Self::Onedrive => "root",
+            Self::Dropbox => "root",
+            Self::Box => "0",
             Self::Gdrive => "root",
             Self::Webdav => "/",
             Self::Local => "",
@@ -285,6 +297,8 @@ pub async fn connect(
         DriveKind::Guangya => Ok(Arc::new(guangya::GuangYa::login(http, account_id, &credentials).await?)),
         DriveKind::Tianyi => Ok(Arc::new(tianyi::Tianyi::login(http, &credentials).await?)),
         DriveKind::Onedrive => Ok(Arc::new(onedrive::OneDrive::login(http, account_id, &credentials).await?)),
+        DriveKind::Dropbox => Ok(Arc::new(dropbox::Dropbox::login(http, account_id, &credentials).await?)),
+        DriveKind::Box => Ok(Arc::new(box_drive::BoxDrive::login(http, account_id, &credentials).await?)),
         DriveKind::Gdrive => Ok(Arc::new(google::GoogleDrive::login(http, account_id, &credentials).await?)),
         DriveKind::Webdav => Ok(Arc::new(webdav::WebDav::login(http, &credentials).await?)),
         DriveKind::Local => Err(AppError::Unsupported(kind.label())),
