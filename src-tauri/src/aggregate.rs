@@ -101,6 +101,44 @@ async fn resolved_drives(manager: &DriveManager) -> Vec<ResolvedDrive> {
     join_all(jobs).await.into_iter().flatten().collect()
 }
 
+/// 聚合命令的分批并发数：一次同时打 2 个网盘，批间稍作间隔，
+/// 避免一次性并发打满所有网盘触发限频（阿里云盘实测 TooManyRequests）
+const AGGREGATE_CONCURRENCY: usize = 2;
+const AGGREGATE_BATCH_PAUSE: Duration = Duration::from_millis(400);
+/// 限频失败的重试延迟
+const RATE_RETRY_DELAY: Duration = Duration::from_millis(2500);
+
+/// 常见限频错误特征（各网盘文案不同，做包含匹配）
+fn is_rate_limit(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("too many")
+        || lower.contains("toomanyrequests")
+        || lower.contains("429")
+        || lower.contains("频")
+        || lower.contains("rate limit")
+}
+
+/// 把任务分批执行：每批 `chunk` 个并发，批间停顿 `pause`；
+/// 兼顾速度与限频，替代一次性全量并发
+async fn join_chunked<F: std::future::Future>(
+    mut jobs: Vec<F>,
+    chunk: usize,
+    pause: Duration,
+) -> Vec<F::Output> {
+    let mut out = Vec::with_capacity(jobs.len());
+    let mut first = true;
+    while !jobs.is_empty() {
+        if !first {
+            tokio::time::sleep(pause).await;
+        }
+        first = false;
+        let end = jobs.len().min(chunk);
+        let batch: Vec<F> = jobs.drain(0..end).collect();
+        out.extend(join_all(batch).await);
+    }
+    out
+}
+
 fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -125,16 +163,46 @@ pub async fn search_all(manager: State<'_, DriveManager>, keyword: String) -> Re
     }
     let drives = resolved_drives(&manager).await;
     let searched = drives.len();
-    let jobs = drives
-        .into_iter()
-        .map(|(drive_id, drive_name, kind_label, _kind, drive)| {
-            let keyword = keyword.clone();
-            async move {
-                let outcome = drive.search(&keyword).await;
-                (drive_id, drive_name, kind_label, outcome)
+    let jobs = drives.iter().map(|(drive_id, drive_name, kind_label, _kind, drive)| {
+        let keyword = keyword.clone();
+        let drive = drive.clone();
+        async move {
+            let outcome = drive.search(&keyword).await;
+            (drive_id.clone(), drive_name.clone(), kind_label.clone(), outcome)
+        }
+    });
+    let mut results = join_chunked(jobs.collect(), AGGREGATE_CONCURRENCY, AGGREGATE_BATCH_PAUSE).await;
+    // 限频的网盘退避后重试一轮（只重试一次，避免无限循环打限频接口）
+    let retry = results
+        .iter()
+        .filter(|(_, _, _, outcome)| {
+            outcome
+                .as_ref()
+                .err()
+                .map_or(false, |e| is_rate_limit(&e.to_string()))
+        })
+        .map(|(id, _, _, _)| id.clone())
+        .collect::<Vec<_>>();
+    if !retry.is_empty() {
+        tokio::time::sleep(RATE_RETRY_DELAY).await;
+        let retry_jobs = drives
+            .iter()
+            .filter(|(id, _, _, _, _)| retry.contains(id))
+            .map(|(drive_id, _, _, _, drive)| {
+                let keyword = keyword.clone();
+                let drive = drive.clone();
+                async move {
+                    let outcome = drive.search(&keyword).await;
+                    (drive_id.clone(), outcome)
+                }
+            });
+        let retried = join_all(retry_jobs).await;
+        for (drive_id, outcome) in retried {
+            if let Some(slot) = results.iter_mut().find(|(id, _, _, _)| *id == drive_id) {
+                slot.3 = outcome;
             }
-        });
-    let results = join_all(jobs).await;
+        }
+    }
     let mut hits = Vec::new();
     let mut failed = Vec::new();
     for (drive_id, drive_name, kind_label, outcome) in results {
@@ -160,18 +228,21 @@ pub async fn search_all(manager: State<'_, DriveManager>, keyword: String) -> Re
 #[tauri::command]
 pub async fn trash_all(manager: State<'_, DriveManager>) -> Result<Vec<TrashBucket>> {
     let drives = resolved_drives(&manager).await;
-    let jobs = drives
-        .into_iter()
-        .map(|(drive_id, drive_name, kind_label, _kind, drive)| async move {
+    let jobs = drives.iter().map(|(drive_id, drive_name, kind_label, _kind, drive)| {
+        let drive_id = drive_id.clone();
+        let drive_name = drive_name.clone();
+        let drive = drive.clone();
+        async move {
             let outcome = drive.list_trash().await;
             let (supported, items, error) = match outcome {
                 Ok(items) => (true, items, None),
                 Err(crate::error::AppError::Unsupported(_)) => (false, Vec::new(), None),
                 Err(e) => (true, Vec::new(), Some(e.to_string())),
             };
-            TrashBucket { drive_id, drive_name, kind_label, supported, items, error }
-        });
-    Ok(join_all(jobs).await)
+            TrashBucket { drive_id, drive_name, kind_label: kind_label.clone(), supported, items, error }
+        }
+    });
+    Ok(join_chunked(jobs.collect(), AGGREGATE_CONCURRENCY, AGGREGATE_BATCH_PAUSE).await)
 }
 
 /// 单网盘并发广度扫描：共享队列 + `workers` 个协程并行列目录。
