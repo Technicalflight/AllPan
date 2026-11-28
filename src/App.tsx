@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { AddDriveDialog } from "@/components/dialogs/add-drive-dialog";
 import { FileBrowser } from "@/components/files/file-browser";
+import { AggregateSearchPage } from "@/components/aggregate/aggregate-search-page";
+import { AggregateTrashPage } from "@/components/aggregate/aggregate-trash-page";
+import { DuplicatesPage } from "@/components/aggregate/duplicates-page";
 import { HubPage } from "@/components/hub/hub-page";
 import { McpPage } from "@/components/hub/mcp-page";
 import { AppSidebar } from "@/components/layout/app-sidebar";
@@ -35,6 +38,10 @@ function App() {
   else if (shown.type === "shareLink") content = <ShareLinkPage />;
   else if (shown.type === "hub") content = <HubPage />;
   else if (shown.type === "mcp") content = <McpPage onOpenHub={() => setView({ type: "hub" })} />;
+  else if (shown.type === "aggregateSearch")
+    content = <AggregateSearchPage keyword={shown.keyword} onOpenDrive={(driveId) => setView({ type: "drive", driveId })} />;
+  else if (shown.type === "aggregateTrash") content = <AggregateTrashPage />;
+  else if (shown.type === "duplicates") content = <DuplicatesPage />;
   else if (shownDrive && shown.type === "trash") {
     content = (
       <TrashPage

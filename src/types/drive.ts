@@ -70,4 +70,7 @@ export type AppView =
   | { type: "settings" }
   | { type: "shareLink" }
   | { type: "hub" }
-  | { type: "mcp" };
+  | { type: "mcp" }
+  | { type: "aggregateSearch"; keyword: string }
+  | { type: "aggregateTrash" }
+  | { type: "duplicates" };

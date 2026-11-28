@@ -88,6 +88,54 @@ export interface QrSession {
 }
 
 /** 115/百度/夸克的扫码会话：图片 data URI + 轮询时要回传的状态 */
+export interface SearchHit {
+  driveId: string;
+  driveName: string;
+  kindLabel: string;
+  file: DriveFile;
+}
+
+export interface DriveFailure {
+  driveId: string;
+  driveName: string;
+  message: string;
+}
+
+export interface AggregatedSearch {
+  hits: SearchHit[];
+  failed: DriveFailure[];
+  searched: number;
+}
+
+export interface TrashBucket {
+  driveId: string;
+  driveName: string;
+  kindLabel: string;
+  supported: boolean;
+  items: DriveFile[];
+  error: string | null;
+}
+
+export interface DuplicateFile {
+  driveId: string;
+  driveName: string;
+  fid: string;
+  name: string;
+  size: number;
+  time: string | null;
+}
+
+export interface DuplicateGroup {
+  key: string;
+  files: DuplicateFile[];
+}
+
+export interface DuplicatesReport {
+  groups: DuplicateGroup[];
+  scanned: number;
+  failed: DriveFailure[];
+}
+
 export interface WebQrSession {
   image: string;
   /** 轮询状态所需信息，原样传回后端 */
@@ -207,6 +255,9 @@ export const api = {
   listFiles: (driveId: string, fid: string) => call<DriveFile[]>("list_files", { driveId, fid }),
   /** 按文件名搜索整个网盘；不支持的网盘会报“暂未支持” */
   searchFiles: (driveId: string, keyword: string) => call<DriveFile[]>("search_files", { driveId, keyword }),
+  searchAll: (keyword: string) => call<AggregatedSearch>("search_all", { keyword }),
+  trashAll: () => call<TrashBucket[]>("trash_all"),
+  duplicatesAll: () => call<DuplicatesReport>("duplicates_all"),
   createFolder: (driveId: string, parentFid: string, name: string) =>
     call<DriveFile>("create_folder", { driveId, parentFid, name }),
   renameFile: (driveId: string, fid: string, name: string) => call<void>("rename_file", { driveId, fid, name }),

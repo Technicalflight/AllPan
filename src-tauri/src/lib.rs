@@ -1,4 +1,5 @@
 mod accounts;
+mod aggregate;
 mod baidu_verify;
 mod browser_import;
 mod commands;
@@ -100,6 +101,9 @@ pub fn run() {
             commands::baidu_verify_sms_check,
             commands::list_files,
             commands::search_files,
+            aggregate::search_all,
+            aggregate::trash_all,
+            aggregate::duplicates_all,
             commands::create_folder,
             commands::rename_file,
             commands::delete_files,

@@ -1,0 +1,199 @@
+import { useEffect, useMemo, useState } from "react";
+import { CopyX, RefreshCw, Trash2 } from "lucide-react";
+import { ErrorView, InlineError, LoadingView, StateView } from "@/components/common/state-view";
+import { PageHeader } from "@/components/layout/page-header";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { api, errorMessage, type DuplicatesReport, type DuplicateFile } from "@/lib/api";
+import { formatSize } from "@/lib/format";
+import { cn } from "@/lib/utils";
+
+/** 跨盘重复文件清理：按（文件名, 大小）分组，勾选多余副本一键删除 */
+export function DuplicatesPage() {
+  const [report, setReport] = useState<DuplicatesReport | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  // 勾选待删除的副本：driveId:fid
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    api
+      .duplicatesAll()
+      .then((report) => {
+        if (!cancelled) setReport(report);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(errorMessage(e));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey]);
+
+  const selectedByDrive = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const key of selected) {
+      const [driveId, fid] = splitKey(key);
+      const list = map.get(driveId) ?? [];
+      list.push(fid);
+      map.set(driveId, list);
+    }
+    return map;
+  }, [selected]);
+
+  const selectedSize = useMemo(() => {
+    if (!report) return 0;
+    let size = 0;
+    for (const group of report.groups) {
+      for (const file of group.files) {
+        if (selected.has(fileKey(file))) size += file.size;
+      }
+    }
+    return size;
+  }, [report, selected]);
+
+  function toggle(file: DuplicateFile) {
+    const key = fileKey(file);
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  }
+
+  async function deleteSelected() {
+    if (!window.confirm(`确定删除选中的 ${selected.size} 个重复文件吗？删除后可在对应网盘回收站恢复。`)) return;
+    setBusy(true);
+    try {
+      for (const [driveId, fids] of selectedByDrive) {
+        await api.deleteFiles(driveId, fids);
+      }
+      // 删除后重新扫描
+      setSelected(new Set());
+      setReloadKey((k) => k + 1);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const groups = report?.groups ?? [];
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <PageHeader
+        actions={
+          <>
+          <Button variant="outline" size="sm" onClick={() => setReloadKey((k) => k + 1)} disabled={loading}>
+            <RefreshCw />
+            重新扫描
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
+            disabled={busy || selected.size === 0}
+            onClick={deleteSelected}
+          >
+            <Trash2 />
+            删除所选{selected.size > 0 ? `（${formatSize(selectedSize)}）` : ""}
+          </Button>
+          </>
+        }
+      >
+        <CopyX className="size-4 shrink-0 text-muted-foreground" />
+        <span className="truncate text-sm font-medium">重复文件清理</span>
+        {report && (
+          <span className="text-xs text-muted-foreground">
+            已扫描 {report.scanned} 个文件 · {groups.length} 组重复
+          </span>
+        )}
+      </PageHeader>
+      {error && (
+        <div className="border-b bg-destructive/8 px-4 py-2 text-xs text-destructive">{error}</div>
+      )}
+      <ScrollArea className="min-h-0 flex-1">
+        {loading ? (
+          <LoadingView label="正在扫描全部网盘（大目录可能需要一些时间）…" />
+        ) : error && !report ? (
+          <ErrorView message={error} onRetry={() => setReloadKey((k) => k + 1)} />
+        ) : !report ? null : (
+          <div className="flex flex-col gap-4 p-4">
+            {report.failed.map((f) => (
+              <InlineError key={f.driveId} message={`${f.driveName}：${f.message}`} />
+            ))}
+            {groups.length === 0 && (
+              <StateView icon={CopyX} title="没有发现重复文件" description="全部网盘都没有同名且同大小的文件" />
+            )}
+            {groups.map((group) => {
+              const wasted = group.files.length > 1 ? group.files.slice(1).reduce((s, f) => s + f.size, 0) : 0;
+              return (
+                <section key={group.key} className="rounded-lg border">
+                  <header
+                    className={cn(
+                      "flex items-center gap-2 border-b px-3 py-2",
+                      selected.size > 0 && "bg-muted/40",
+                    )}
+                  >
+                    <h3 className="min-w-0 flex-1 truncate text-sm font-medium">{group.key}</h3>
+                    <span className="text-xs text-muted-foreground">
+                      {group.files.length} 份 · 可释放 {formatSize(wasted)}
+                    </span>
+                  </header>
+                  <ul>
+                    {group.files.map((file) => {
+                      const key = fileKey(file);
+                      return (
+                        <li
+                          key={key}
+                          className="flex items-center gap-3 px-3 py-2 text-sm hover:bg-muted/60"
+                        >
+                          <Checkbox
+                            checked={selected.has(key)}
+                            onCheckedChange={() => toggle(file)}
+                            aria-label={`选择 ${file.driveName} 上的 ${file.name}`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate">
+                              {file.driveName}
+                              <span className="ml-2 text-xs text-muted-foreground">{file.fid}</span>
+                            </p>
+                            <p className="text-xs text-muted-foreground">
+                              {file.time ?? "—"} · {formatSize(file.size)}
+                            </p>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              );
+            })}
+          </div>
+        )}
+      </ScrollArea>
+    </div>
+  );
+}
+
+function fileKey(file: DuplicateFile): string {
+  return `${file.driveId}:${file.fid}`;
+}
+
+function splitKey(key: string): [string, string] {
+  const index = key.indexOf(":");
+  return [key.slice(0, index), key.slice(index + 1)];
+}

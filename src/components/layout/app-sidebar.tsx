@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowDownUp, Bot, Ellipsis, Link2, Network, Plus, Settings, Trash, Trash2 } from "lucide-react";
+import { ArrowDownUp, Bot, CopyX, Ellipsis, Link2, Network, Plus, Search, Settings, Trash, Trash2, ArchiveRestore } from "lucide-react";
 import { toast } from "sonner";
 import { DriveBackdrop, DriveIcon } from "@/components/common/file-icon";
 import { ConfirmDialog } from "@/components/dialogs/confirm-dialog";
@@ -130,6 +130,36 @@ export function AppSidebar({ view, onViewChange, onAddDrive }: AppSidebarProps) 
           <SidebarGroupLabel>工具</SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="跨盘搜索"
+                  isActive={view.type === "aggregateSearch"}
+                  onClick={() => onViewChange({ type: "aggregateSearch", keyword: "" })}
+                >
+                  <Search />
+                  <span>跨盘搜索</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="回收站聚合"
+                  isActive={view.type === "aggregateTrash"}
+                  onClick={() => onViewChange({ type: "aggregateTrash" })}
+                >
+                  <ArchiveRestore />
+                  <span>回收站聚合</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="重复文件清理"
+                  isActive={view.type === "duplicates"}
+                  onClick={() => onViewChange({ type: "duplicates" })}
+                >
+                  <CopyX />
+                  <span>重复清理</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
               <SidebarMenuItem>
                 <SidebarMenuButton
                   tooltip="解析分享链接"
