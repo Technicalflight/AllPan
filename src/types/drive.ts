@@ -56,6 +56,8 @@ export interface AppSettings {
   connections: number;
   /** 全局下载限速，KB/s，0 表示不限速 */
   speedLimit: number;
+  /** 限速时段：在时段内用 windowSpeed 限速（如夜间限速），其余时间用 speedLimit */
+  speedWindow: { enabled: boolean; start: string; end: string; kbPerSec: number };
   /** 传输完成或失败时发系统通知（窗口在前台时不发） */
   notify: boolean;
   confirmDelete: boolean;

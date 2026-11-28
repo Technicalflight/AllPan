@@ -144,6 +144,59 @@ export function SettingsPage() {
                 </SelectContent>
               </Select>
             </Row>
+            <Row
+              label="限速时段"
+              description="在指定时间段内改用更低的限速（如夜间挂机），其余时间用上面的基础限速"
+            >
+              <Switch
+                checked={settings.speedWindow.enabled}
+                onCheckedChange={(checked) => updateSettings({ speedWindow: { ...settings.speedWindow, enabled: checked } })}
+              />
+            </Row>
+            {settings.speedWindow.enabled && (
+              <>
+                <Row label="时段开始" description="如 23:00">
+                  <Input
+                    className="w-28 text-center"
+                    value={settings.speedWindow.start}
+                    placeholder="23:00"
+                    onChange={(e) =>
+                      updateSettings({ speedWindow: { ...settings.speedWindow, start: e.target.value } })
+                    }
+                  />
+                </Row>
+                <Row label="时段结束" description="如 08:00（结束时间在开始之前表示跨午夜）">
+                  <Input
+                    className="w-28 text-center"
+                    value={settings.speedWindow.end}
+                    placeholder="08:00"
+                    onChange={(e) =>
+                      updateSettings({ speedWindow: { ...settings.speedWindow, end: e.target.value } })
+                    }
+                  />
+                </Row>
+                <Row label="时段内限速" description="时段内所有下载任务共用这个速度上限">
+                  <Select
+                    items={SPEED_LIMIT_ITEMS}
+                    value={String(settings.speedWindow.kbPerSec)}
+                    onValueChange={(v) =>
+                      v != null && updateSettings({ speedWindow: { ...settings.speedWindow, kbPerSec: Number(v) } })
+                    }
+                  >
+                    <SelectTrigger className="w-28">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {SPEED_LIMIT_ITEMS.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {item.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Row>
+              </>
+            )}
             <Row label="完成通知" description="窗口不在前台时，传输完成或失败会弹出系统通知">
               <Switch checked={settings.notify} onCheckedChange={(checked) => updateSettings({ notify: checked })} />
             </Row>

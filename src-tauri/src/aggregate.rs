@@ -7,10 +7,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::join_all;
 use serde::Serialize;
 use tauri::State;
+
+type DupIndex = std::sync::Mutex<BTreeMap<(String, u64), Vec<DuplicateFile>>>;
 
 use crate::accounts::DriveManager;
 use crate::drive::{Drive, DriveFile, DriveKind};
@@ -19,6 +22,8 @@ use crate::error::Result;
 /// 全量树扫描的保护上限：条数与深度都封顶，防止巨型目录把应用拖死
 const DUP_MAX_ITEMS_PER_DRIVE: usize = 20_000;
 const DUP_MAX_DEPTH: usize = 12;
+/// 每个网盘的并发目录列表数：2 个在多数云盘 API 限频内明显加速大目录扫描
+const DUP_WORKERS_PER_DRIVE: usize = 2;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,7 +89,9 @@ pub struct DuplicatesReport {
 }
 
 /// 枚举已连接网盘并解析出驱动实例（并行），解析失败的直接丢弃
-async fn resolved_drives(manager: &DriveManager) -> Vec<(String, String, String, DriveKind, Arc<dyn Drive>)> {
+type ResolvedDrive = (String, String, String, DriveKind, Arc<dyn Drive>);
+
+async fn resolved_drives(manager: &DriveManager) -> Vec<ResolvedDrive> {
     let accounts = manager.list();
     let jobs = accounts.into_iter().map(|account| async move {
         let label = account.kind.label().to_owned();
@@ -167,66 +174,152 @@ pub async fn trash_all(manager: State<'_, DriveManager>) -> Result<Vec<TrashBuck
     Ok(join_all(jobs).await)
 }
 
-/// 递归收集一个网盘的全量文件（带保护上限）
-async fn walk_drive(drive: &Arc<dyn Drive>, root: &str) -> std::result::Result<Vec<DriveFile>, String> {
-    let mut out: Vec<DriveFile> = Vec::new();
-    let mut queue: Vec<(String, usize)> = vec![(root.to_owned(), 0)];
-    let mut visited: BTreeMap<String, ()> = BTreeMap::new();
-    while let Some((fid, depth)) = queue.pop() {
-        if depth > DUP_MAX_DEPTH || out.len() >= DUP_MAX_ITEMS_PER_DRIVE || visited.contains_key(&fid) {
-            continue;
-        }
-        visited.insert(fid.clone(), ());
-        let files = drive.list(&fid).await.map_err(|e| e.to_string())?;
-        for file in files {
-            if file.is_dir {
-                if out.len() < DUP_MAX_ITEMS_PER_DRIVE {
-                    queue.push((file.fid.clone(), depth + 1));
+/// 单网盘并发广度扫描：共享队列 + `workers` 个协程并行列目录。
+/// 目录列表是网络 IO，并发是真实加速；完成判定用
+/// "队列空 && 在飞任务 0"（其他 worker 可能正在列目录、还会往队列里塞子目录）。
+/// 失败的目录跳过并记录首个错误，其余目录继续扫（部分结果优于全盘放弃）。
+async fn walk_drive_concurrent(
+    drive: Arc<dyn Drive>,
+    root: &str,
+    workers: usize,
+) -> std::result::Result<Vec<DriveFile>, String> {
+    struct Walk {
+        queue: std::collections::VecDeque<(String, usize)>,
+        visited: BTreeMap<String, ()>,
+        files: Vec<DriveFile>,
+        in_flight: usize,
+        first_error: Option<String>,
+    }
+    let state = Arc::new(std::sync::Mutex::new(Walk {
+        queue: std::collections::VecDeque::from([(root.to_owned(), 0usize)]),
+        visited: BTreeMap::new(),
+        files: Vec::new(),
+        in_flight: 0,
+        first_error: None,
+    }));
+
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let state = Arc::clone(&state);
+        let drive = drive.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                // 取一个待列目录；队列空且没有在飞任务时，本盘扫描完成、退出
+                enum Next {
+                    Folder(String, usize),
+                    Wait,
+                    Done,
                 }
-            } else {
-                out.push(file);
-                if out.len() >= DUP_MAX_ITEMS_PER_DRIVE {
-                    return Ok(out);
+                let next = {
+                    let mut st = state.lock().expect("walk lock");
+                    match st.queue.pop_front() {
+                        Some(item) => {
+                            st.in_flight += 1;
+                            Next::Folder(item.0, item.1)
+                        }
+                        None => {
+                            if st.in_flight == 0 {
+                                Next::Done
+                            } else {
+                                // 还有 worker 在列目录（会往队列塞子目录），稍等再取
+                                Next::Wait
+                            }
+                        }
+                    }
+                };
+                match next {
+                    Next::Folder(fid, depth) => {
+                        if depth > DUP_MAX_DEPTH {
+                            let mut st = state.lock().expect("walk lock");
+                            st.in_flight -= 1;
+                            continue;
+                        }
+                        let outcome = drive.list(&fid).await;
+                        let mut st = state.lock().expect("walk lock");
+                        st.in_flight -= 1;
+                        match outcome {
+                            Err(e) => {
+                                if st.first_error.is_none() {
+                                    st.first_error = Some(e.to_string());
+                                }
+                            }
+                            Ok(files) => {
+                                for file in files {
+                                    if st.files.len() >= DUP_MAX_ITEMS_PER_DRIVE {
+                                        break;
+                                    }
+                                    if file.is_dir {
+                                        if !st.visited.contains_key(&file.fid) {
+                                            st.visited.insert(file.fid.clone(), ());
+                                            st.queue.push_back((file.fid.clone(), depth + 1));
+                                        }
+                                    } else {
+                                        st.files.push(file);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Next::Wait => {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                    Next::Done => break,
                 }
             }
-        }
+        }));
     }
-    Ok(out)
+    for handle in handles {
+        handle.await.expect("扫描 worker 不应 panic");
+    }
+    let st = Arc::try_unwrap(state).ok().expect("walk lock").into_inner().expect("walk lock");
+    if let Some(error) = st.first_error {
+        return Err(error);
+    }
+    Ok(st.files)
 }
 
-/// 跨盘重复文件清理：全盘扫描 +（文件名, 大小）分组，只保留有 ≥2 份的组
+/// 跨盘重复文件清理：全盘并发扫描 +（文件名, 大小）增量折叠分组，只保留 ≥2 份的组
 #[tauri::command]
 pub async fn duplicates_all(manager: State<'_, DriveManager>) -> Result<DuplicatesReport> {
     let drives = resolved_drives(&manager).await;
+    // 共享索引：扫描完的盘立即折叠进索引（比对与扫描重叠，而非扫完再串行比对）
+    let index: Arc<DupIndex> = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let scanned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let jobs = drives
         .into_iter()
-        .map(|(drive_id, drive_name, _label, kind, drive)| async move {
-            let outcome = walk_drive(&drive, kind.root_fid()).await;
-            (drive_id, drive_name, outcome)
-        });
-    let results = join_all(jobs).await;
-    let mut failed = Vec::new();
-    let mut index: BTreeMap<(String, u64), Vec<DuplicateFile>> = BTreeMap::new();
-    let mut scanned = 0usize;
-    for (drive_id, drive_name, outcome) in results {
-        match outcome {
-            Ok(files) => {
-                scanned += files.len();
-                for file in files {
-                    let key = (file.name.to_lowercase(), file.size.unwrap_or(0));
-                    index.entry(key).or_default().push(DuplicateFile {
-                        drive_id: drive_id.clone(),
-                        drive_name: drive_name.clone(),
-                        fid: file.fid.clone(),
-                        name: file.name.clone(),
-                        size: file.size.unwrap_or(0),
-                        time: file.time.clone(),
-                    });
+        .map(|(drive_id, drive_name, _label, kind, drive)| {
+            let index = Arc::clone(&index);
+            let scanned = Arc::clone(&scanned);
+            async move {
+                let outcome = walk_drive_concurrent(drive, kind.root_fid(), DUP_WORKERS_PER_DRIVE).await;
+                match outcome {
+                    Ok(files) => {
+                        scanned.fetch_add(files.len(), std::sync::atomic::Ordering::Relaxed);
+                        let mut fold = index.lock().expect("dup index lock");
+                        for file in files {
+                            let key = (file.name.to_lowercase(), file.size.unwrap_or(0));
+                            fold.entry(key).or_default().push(DuplicateFile {
+                                drive_id: drive_id.clone(),
+                                drive_name: drive_name.clone(),
+                                fid: file.fid.clone(),
+                                name: file.name.clone(),
+                                size: file.size.unwrap_or(0),
+                                time: file.time.clone(),
+                            });
+                        }
+                        None
+                    }
+                    Err(message) => Some((drive_id, drive_name, message)),
                 }
             }
-            Err(message) => failed.push(DriveFailure { drive_id, drive_name, message }),
-        }
+        });
+    let failures = join_all(jobs).await;
+    let mut failed = Vec::new();
+    for failure in failures.into_iter().flatten() {
+        failed.push(DriveFailure { drive_id: failure.0, drive_name: failure.1, message: failure.2 });
     }
+    let scanned = scanned.load(std::sync::atomic::Ordering::Relaxed);
+    let index = Arc::try_unwrap(index).ok().expect("dup index lock").into_inner().expect("dup index lock");
     let groups = index
         .into_iter()
         .filter(|(_, files)| files.len() >= 2)

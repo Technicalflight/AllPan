@@ -131,6 +131,7 @@ pub fn run() {
             commands::set_max_concurrent,
             commands::set_connections,
             commands::set_speed_limit,
+            commands::set_speed_window,
             commands::notify,
             commands::drive_icon,
             hub::commands::hub_config,

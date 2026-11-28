@@ -309,6 +309,8 @@ export const api = {
   setConnections: (n: number) => call<void>("set_connections", { n }),
   /** KB/s，0 表示不限速 */
   setSpeedLimit: (kb: number) => call<void>("set_speed_limit", { kb }),
+  setSpeedWindow: (enabled: boolean, start: string, end: string, kb: number) =>
+    call<void>("set_speed_window", { enabled, start, end, kb }),
   notify: (title: string, body: string) => call<void>("notify", { title, body }),
 };
 

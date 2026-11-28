@@ -48,6 +48,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   maxConcurrent: 3,
   connections: 8,
   speedLimit: 0,
+  speedWindow: { enabled: false, start: "23:00", end: "08:00", kbPerSec: 512 },
   notify: true,
   confirmDelete: true,
   closeAction: "ask",
@@ -55,6 +56,19 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 /** 上传完成后延迟刷新目标目录，同一目录连续完成多个文件时只刷新一次 */
 const REFRESH_DELAY_MS = 800;
+
+function normalizeSpeedWindow(raw: unknown): AppSettings["speedWindow"] {
+  const value = (raw ?? {}) as Partial<AppSettings["speedWindow"]>;
+  const hhmm = (v: unknown, fallback: string) =>
+    typeof v === "string" && /^\d{1,2}:\d{2}$/.test(v.trim()) ? v.trim() : fallback;
+  const kb = Math.max(0, Math.floor(Number(value.kbPerSec) || 0));
+  return {
+    enabled: value.enabled === true,
+    start: hhmm(value.start, "23:00"),
+    end: hhmm(value.end, "08:00"),
+    kbPerSec: kb,
+  };
+}
 
 function loadSettings(): AppSettings {
   try {
@@ -66,6 +80,7 @@ function loadSettings(): AppSettings {
       maxConcurrent: Math.min(5, Math.max(1, Number(parsed.maxConcurrent) || DEFAULT_SETTINGS.maxConcurrent)),
       connections: Math.min(32, Math.max(1, Number(parsed.connections) || DEFAULT_SETTINGS.connections)),
       speedLimit: Math.max(0, Math.floor(Number(parsed.speedLimit) || 0)),
+      speedWindow: normalizeSpeedWindow(parsed.speedWindow),
       notify: typeof parsed.notify === "boolean" ? parsed.notify : DEFAULT_SETTINGS.notify,
       confirmDelete:
         typeof parsed.confirmDelete === "boolean" ? parsed.confirmDelete : DEFAULT_SETTINGS.confirmDelete,
@@ -365,6 +380,13 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     api.setSpeedLimit(state.settings.speedLimit).catch(() => {});
   }, [state.settings.speedLimit]);
+
+  useEffect(() => {
+    const window = state.settings.speedWindow;
+    api
+      .setSpeedWindow(window.enabled, window.start, window.end, window.kbPerSec)
+      .catch(() => {});
+  }, [state.settings.speedWindow]);
 
   // 传输从进行中变成完成 / 失败时发系统通知；窗口在前台时不打扰，启动时载入的旧任务也不算。
   // 同一批变化合成一条，免得一次传完几十个文件就弹几十条

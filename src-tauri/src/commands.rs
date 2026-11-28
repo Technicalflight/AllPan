@@ -471,6 +471,18 @@ pub fn set_speed_limit(transfers: Transfers<'_>, kb: u64) {
     transfers.set_speed_limit(kb);
 }
 
+/// 限速时段：时段内用 kb 限速，时段外用基础限速
+#[tauri::command]
+pub fn set_speed_window(
+    transfers: Transfers<'_>,
+    enabled: bool,
+    start: String,
+    end: String,
+    kb: u64,
+) {
+    transfers.set_speed_window(enabled, start, end, kb);
+}
+
 /// 弹一条系统通知。前端决定什么时候发（设置开关、窗口是否在前台），这里只负责显示
 #[tauri::command]
 pub fn notify(app: tauri::AppHandle, title: String, body: String) -> Result<()> {

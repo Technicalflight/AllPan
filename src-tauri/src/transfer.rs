@@ -20,6 +20,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::fs;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use chrono::Timelike;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -38,6 +39,32 @@ const SEGMENT_MIN_LEN: u64 = 8 * 1024 * 1024;
 /// 每个文件默认的下载连接数，可在设置里调整
 const DEFAULT_CONNECTIONS: usize = 8;
 const MAX_CONNECTIONS: usize = 32;
+
+/// 限速时段：在 [start, end) 分钟区间内用 window_kb 限速，其余时间用基础限速。
+/// start > end 表示跨午夜区间（如 22:00 → 08:00）
+#[derive(Clone, Copy)]
+pub(crate) struct SpeedWindow {
+    pub start_minute: u32,
+    pub end_minute: u32,
+    pub kb_per_sec: u64,
+}
+
+fn now_minutes() -> u32 {
+    let now = chrono::Local::now();
+    now.hour() * 60 + now.minute()
+}
+
+fn in_window(now: u32, start: u32, end: u32) -> bool {
+    if start == end {
+        return false;
+    }
+    if start < end {
+        now >= start && now < end
+    } else {
+        // 跨午夜
+        now >= start || now < end
+    }
+}
 
 /// 全局下载限速（令牌桶），所有下载任务、所有分段共用一个额度；limit 为 0 表示不限速
 #[derive(Default)]
@@ -259,6 +286,10 @@ pub struct TransferManager {
     /// 不过滤内网地址，只给 WebDAV 用（服务器地址是用户自己填的，常见是局域网 NAS）
     lan_http: Client,
     limiter: RateLimiter,
+    /// 基础限速（KB/s，0 不限速）——时段外的值
+    base_speed_kb: std::sync::atomic::AtomicU64,
+    /// 限速时段配置：Some 时按时段动态切换令牌桶速率
+    speed_window: std::sync::Mutex<Option<SpeedWindow>>,
     file: PathBuf,
     /// 有未保存的改动；进度更新不算，状态变化和续传信息才算
     dirty: AtomicBool,
@@ -285,6 +316,8 @@ impl TransferManager {
         let file = data_dir.join("transfers.json");
         let entries = load(&file);
         Ok(Self {
+            base_speed_kb: std::sync::atomic::AtomicU64::new(0),
+            speed_window: std::sync::Mutex::new(None),
             app,
             http,
             lan_http,
@@ -300,11 +333,16 @@ impl TransferManager {
         let me = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             let mut tick = tokio::time::interval(SAVE_INTERVAL);
+            let mut speed_tick = tokio::time::interval(Duration::from_secs(30));
             loop {
-                tick.tick().await;
-                if let Err(e) = me.save().await {
-                    me.changed();
-                    eprintln!("[allpan] 保存传输记录失败：{e}");
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if let Err(e) = me.save().await {
+                            me.changed();
+                            eprintln!("[allpan] 保存传输记录失败：{e}");
+                        }
+                    }
+                    _ = speed_tick.tick() => me.apply_speed(),
                 }
             }
         });
@@ -354,7 +392,39 @@ impl TransferManager {
 
     /// 全局下载限速，单位 KB/s，0 表示不限速；正在进行的下载立刻生效
     pub fn set_speed_limit(&self, kb_per_sec: u64) {
+        self.base_speed_kb.store(kb_per_sec, Ordering::Relaxed);
+        self.apply_speed();
         self.limiter.set(kb_per_sec.saturating_mul(1024));
+    }
+
+    /// 限速时段：enabled=false 清除时段，恢复基础限速
+    pub fn set_speed_window(&self, enabled: bool, start: String, end: String, kb_per_sec: u64) {
+        let window = if enabled {
+            parse_hhmm(&start).zip(parse_hhmm(&end)).map(|(s, e)| SpeedWindow {
+                start_minute: s,
+                end_minute: e,
+                kb_per_sec,
+            })
+        } else {
+            None
+        };
+        *self.speed_window.lock().expect("speed window lock") = window;
+        self.apply_speed();
+    }
+
+    /// 按当前时间重算令牌桶速率：时段内用时段值，时段外用基础值。
+    /// 只在数值变化时调 limiter.set（set 会清空令牌桶，重复调用会造成突发）
+    fn apply_speed(&self) {
+        let base = self.base_speed_kb.load(Ordering::Relaxed);
+        let window = *self.speed_window.lock().expect("speed window lock");
+        let now_minute = chrono::Local::now().hour() * 60 + chrono::Local::now().minute();
+        let kb = match window {
+            Some(w) if in_window(now_minute, w.start_minute, w.end_minute) => w.kb_per_sec,
+            _ => base,
+        };
+        if self.limiter.limit.load(Ordering::Relaxed) != kb.saturating_mul(1024) {
+            self.limiter.set(kb.saturating_mul(1024));
+        }
     }
 
     /// 文件夹会递归展开成逐个文件的任务，并在本地建好对应的目录结构；
@@ -1369,5 +1439,41 @@ mod tests {
         assert_eq!(entries.len(), 1);
         let task = &entries[0].task;
         assert_eq!((task.status, task.speed, task.transferred, task.hashing), (Status::Paused, 0, 0, false));
+    }
+}
+
+/// "HH:MM" → 当日分钟数；解析失败返回 None
+fn parse_hhmm(text: &str) -> Option<u32> {
+    let (h, m) = text.trim().split_once(':')?;
+    let hour: u32 = h.trim().parse().ok()?;
+    let minute: u32 = m.trim().parse().ok()?;
+    (hour < 24 && minute < 60).then(|| hour * 60 + minute)
+}
+
+#[cfg(test)]
+mod speed_window_tests {
+    use super::*;
+
+    #[test]
+    fn parse_hhmm_forms() {
+        assert_eq!(parse_hhmm("23:00"), Some(23 * 60));
+        assert_eq!(parse_hhmm("0:05"), Some(5));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("abc"), None);
+    }
+
+    #[test]
+    fn window_boundaries() {
+        // 常规区间 [600, 1440)
+        assert!(in_window(600, 600, 1440));
+        assert!(in_window(700, 600, 1440));
+        assert!(!in_window(599, 600, 1440));
+        // 跨午夜区间 [1320, 480)：22:00 → 08:00
+        assert!(in_window(23 * 60, 1320, 480));
+        assert!(in_window(0, 1320, 480));
+        assert!(in_window(7 * 60 + 59, 1320, 480));
+        assert!(!in_window(8 * 60, 1320, 480));
+        // start == end 表示空区间
+        assert!(!in_window(600, 600, 600));
     }
 }
