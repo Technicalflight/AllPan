@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { CopyX, RefreshCw, Trash2 } from "lucide-react";
-import { ErrorView, InlineError, LoadingView, StateView } from "@/components/common/state-view";
+import { ErrorView, InlineError, StateView } from "@/components/common/state-view";
 import { PageHeader } from "@/components/layout/page-header";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Progress } from "@/components/ui/progress";
 import { api, errorMessage, type DuplicatesReport, type DuplicateFile } from "@/lib/api";
 import { formatSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -18,11 +20,24 @@ export function DuplicatesPage() {
   // 勾选待删除的副本：driveId:fid
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState(false);
+  // 扫描进度：事件驱动（每个网盘扫完 +1）
+  const [progress, setProgress] = useState({ total: 0, completed: 0, scanned: 0 });
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setProgress({ total: 0, completed: 0, scanned: 0 });
+    // 监听后端进度事件：每个网盘扫完发一次
+    const unlisten = listen<{
+      total: number;
+      completed: number;
+      scanned: number;
+      driveName: string;
+      ok: boolean;
+    }>("aggregate://duplicates-progress", (e) => {
+      if (!cancelled) setProgress(e.payload);
+    });
     api
       .duplicatesAll()
       .then((report) => {
@@ -36,6 +51,7 @@ export function DuplicatesPage() {
       });
     return () => {
       cancelled = true;
+      unlisten.then((fn) => fn());
     };
   }, [reloadKey]);
 
@@ -127,7 +143,13 @@ export function DuplicatesPage() {
       )}
       <ScrollArea className="min-h-0 flex-1">
         {loading ? (
-          <LoadingView label="正在扫描全部网盘（大目录可能需要一些时间）…" />
+          <div className="flex flex-col items-center justify-center gap-4 py-20">
+            <Progress value={progress.total > 0 ? (progress.completed / progress.total) * 100 : 5} className="w-72" />
+            <p className="text-sm text-muted-foreground">
+              已扫描 {progress.completed}/{progress.total || "…"} 个网盘 · 收集 {progress.scanned} 个文件
+            </p>
+            <p className="text-xs text-muted-foreground">大目录可能需要一些时间，可离开此页后台继续</p>
+          </div>
         ) : error && !report ? (
           <ErrorView message={error} onRetry={() => setReloadKey((k) => k + 1)} />
         ) : !report ? null : (

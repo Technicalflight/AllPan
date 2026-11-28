@@ -49,11 +49,6 @@ pub(crate) struct SpeedWindow {
     pub kb_per_sec: u64,
 }
 
-fn now_minutes() -> u32 {
-    let now = chrono::Local::now();
-    now.hour() * 60 + now.minute()
-}
-
 fn in_window(now: u32, start: u32, end: u32) -> bool {
     if start == end {
         return false;

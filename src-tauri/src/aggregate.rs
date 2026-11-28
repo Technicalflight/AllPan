@@ -11,13 +11,17 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use serde::Serialize;
-use tauri::State;
+use serde_json::json;
+use tauri::{Emitter, State};
 
 type DupIndex = std::sync::Mutex<BTreeMap<(String, u64), Vec<DuplicateFile>>>;
 
 use crate::accounts::DriveManager;
 use crate::drive::{Drive, DriveFile, DriveKind};
 use crate::error::Result;
+
+/// 重复扫描的进度事件：每个网盘扫完发一次
+pub const DUP_PROGRESS_EVENT: &str = "aggregate://duplicates-progress";
 
 /// 全量树扫描的保护上限：条数与深度都封顶，防止巨型目录把应用拖死
 const DUP_MAX_ITEMS_PER_DRIVE: usize = 20_000;
@@ -349,20 +353,42 @@ async fn walk_drive_concurrent(
     Ok(st.files)
 }
 
-/// 跨盘重复文件清理：全盘并发扫描 +（文件名, 大小）增量折叠分组，只保留 ≥2 份的组
+/// 跨盘重复文件清理：全盘并发扫描 +（文件名, 大小）增量折叠分组，只保留 ≥2 份的组。
+/// 扫描期间每个网盘完成时发 `aggregate://duplicates-progress` 进度事件
 #[tauri::command]
-pub async fn duplicates_all(manager: State<'_, DriveManager>) -> Result<DuplicatesReport> {
+pub async fn duplicates_all(
+    app: tauri::AppHandle,
+    manager: State<'_, DriveManager>,
+) -> Result<DuplicatesReport> {
     let drives = resolved_drives(&manager).await;
+    let total = drives.len();
     // 共享索引：扫描完的盘立即折叠进索引（比对与扫描重叠，而非扫完再串行比对）
     let index: Arc<DupIndex> = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     let scanned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let jobs = drives
         .into_iter()
         .map(|(drive_id, drive_name, _label, kind, drive)| {
             let index = Arc::clone(&index);
             let scanned = Arc::clone(&scanned);
+            let completed = Arc::clone(&completed);
+            let app = app.clone();
             async move {
                 let outcome = walk_drive_concurrent(drive, kind.root_fid(), DUP_WORKERS_PER_DRIVE).await;
+                let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let scanned_now = scanned.load(std::sync::atomic::Ordering::Relaxed);
+                // 每个网盘扫完即发进度事件，前端实时更新进度条
+                let _ = app.emit(
+                    DUP_PROGRESS_EVENT,
+                    json!({
+                        "total": total,
+                        "completed": done,
+                        "scanned": scanned_now,
+                        "driveId": drive_id,
+                        "driveName": drive_name,
+                        "ok": outcome.is_ok(),
+                    }),
+                );
                 match outcome {
                     Ok(files) => {
                         scanned.fetch_add(files.len(), std::sync::atomic::Ordering::Relaxed);
