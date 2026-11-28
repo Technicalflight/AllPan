@@ -117,6 +117,9 @@ const DRIVE_TINT: Record<DriveKind, string> = {
   xunlei: "from-blue-500 to-cyan-500",
   c139: "from-sky-400 to-blue-500",
   guangya: "from-amber-400 to-orange-500",
+  tianyi: "from-cyan-500 to-blue-600",
+  onedrive: "from-blue-400 to-sky-600",
+  gdrive: "from-green-400 to-yellow-500",
   webdav: "from-emerald-400 to-teal-600",
   local: "from-slate-400 to-slate-600",
 };

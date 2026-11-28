@@ -28,6 +28,7 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+use percent_encoding::{CONTROLS, AsciiSet, percent_decode_str, utf8_percent_encode};
 
 use chrono::{TimeDelta, Utc};
 
@@ -107,6 +108,8 @@ impl Alipan {
             None => random_key()?,
         };
 
+        // 不种子网页端的 access token：它属于网页客户端（只有 2 小时有效期，且下载范围受限，
+        // 预览会 403），一律走和扫码登录相同的刷新链路，换取全量权限的令牌
         let token = request_token(&http, refresh_token).await?;
         let signature = sign(&key, &device_id, &token.user_id)?;
         let mut drive = Self {
@@ -119,11 +122,12 @@ impl Alipan {
             backup_drive: token.default_drive_id.clone(),
             resource_drive: None,
         };
-        // refresh token 用过一次就会轮换，拿到新的立刻写回
-        drive.save_credentials(&token.refresh_token)?;
+        // refresh token 用过一次就会轮换，拿到新的立刻写回；同时存下 access token / 用户 ID，
+        // 重启时还能种子恢复（浏览器导入的令牌在有效期内不消耗刷新令牌）
+        drive.save_credentials(&token)?;
 
+        create_session(&drive.http, &drive.key, &token.refresh_token, drive.headers(&token.access_token)).await?;
         let headers = drive.headers(&token.access_token);
-        create_session(&drive.http, &drive.key, &token.refresh_token, headers).await?;
         // 备份盘 / 资源库的 drive_id 由用户服务返回；查不到时只能退回 token 里的默认盘
         match send::<UserInfo>(&drive.http, USER_INFO_URL, &json!({}), headers).await {
             Ok(Ok(user)) => {
@@ -143,9 +147,12 @@ impl Alipan {
         Ok(drive)
     }
 
-    fn save_credentials(&self, refresh_token: &str) -> Result<()> {
+    fn save_credentials(&self, token: &Token) -> Result<()> {
         let credentials = Credentials::from([
-            ("refreshToken".to_owned(), refresh_token.to_owned()),
+            ("refreshToken".to_owned(), token.refresh_token.clone()),
+            ("accessToken".to_owned(), token.access_token.clone()),
+            ("userId".to_owned(), token.user_id.clone()),
+            ("defaultDriveId".to_owned(), token.default_drive_id.clone()),
             ("deviceId".to_owned(), self.device_id.clone()),
             ("privateKey".to_owned(), hex::encode(self.key.to_bytes())),
         ]);
@@ -178,7 +185,7 @@ impl Alipan {
         let token = request_token(&self.http, &session.refresh_token).await?;
         // 服务端已经轮换了 refresh token，先更新内存，保存失败也不能让这个账号就此失效
         *session = Session::from(&token);
-        if let Err(e) = self.save_credentials(&token.refresh_token) {
+        if let Err(e) = self.save_credentials(&token) {
             eprintln!("[allpan] 阿里云盘新令牌保存失败，重启后可能需要重新登录：{e}");
         }
         create_session(&self.http, &self.key, &session.refresh_token, self.headers(&session.access_token)).await
@@ -365,6 +372,41 @@ impl Drive for Alipan {
         }
         public_url(&link.url)?;
         // 下载地址校验 Referer，不带会返回 403
+        // 接口签发的链接是混合编码的（有的参数 %2F 转义、有的裸放），而 CDN 重算签名
+        // 对查询串的编码形式敏感；同时被签名的头只有 Referer，它的值由签发方决定——
+        // 网页端令牌签发的链接可能绑定了不同的来源形式。编码 × Referer 逐个组合预检，
+        // 用 1 字节的 Range 挑出服务端认可的那一种，预览和下载都按它走
+        let variants = download_url_variants(&link.url);
+        const REFERER_VARIANTS: [&str; 5] = [
+            REFERER,
+            "https://www.alipan.com",
+            "https://www.aliyundrive.com/",
+            "https://www.aliyundrive.com",
+            "",
+        ];
+        for (rindex, referer) in REFERER_VARIANTS.iter().enumerate() {
+            for (qindex, url) in variants.iter().enumerate() {
+                let mut request = self.http.get(url).header(reqwest::header::RANGE, "bytes=0-0");
+                if !referer.is_empty() {
+                    request = request.header("Referer", *referer);
+                }
+                let response = request.send().await?;
+                if response.status().is_success() {
+                    eprintln!(
+                        "[allpan] 阿里云盘 drive：下载链接预检通过（Referer 变体 {}，编码变体 {}）",
+                        rindex + 1,
+                        qindex + 1
+                    );
+                    let headers = if referer.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![("Referer", (*referer).to_owned())]
+                    };
+                    return Ok(DownloadLink { url: url.clone(), size: link.size, headers });
+                }
+            }
+        }
+        // 全部组合都被拒：把原样链接交回预览流程，它会记录 CDN 的完整拒绝原因
         Ok(DownloadLink { url: link.url, size: link.size, headers: vec![("Referer", REFERER.to_owned())] })
     }
 
@@ -1071,6 +1113,62 @@ struct Created {
     exist: bool,
 }
 
+/// RFC3986 非保留字符（A-Za-z0-9-_.~）以外的全部转义
+const RFC3986_SET: &AsciiSet = &CONTROLS
+    .add(b' ').add(b'!').add(b'"').add(b'#').add(b'$').add(b'%').add(b'&').add(b'\'').add(b'(')
+    .add(b')').add(b'*').add(b'+').add(b',').add(b'/').add(b':').add(b';').add(b'<').add(b'=')
+    .add(b'>').add(b'?').add(b'@').add(b'[').add(b'\\').add(b']').add(b'^').add(b'`').add(b'{')
+    .add(b'|').add(b'}');
+
+/// 下载链接的查询串编码变体：原样、全量 RFC3986 编码（OSS4 签名规范串的形式）、
+/// 全量解码。接口签发的链接可能混合两种编码，而 CDN 重算签名按其中一种来
+fn download_url_variants(url: &str) -> Vec<String> {
+    let Some((base, query)) = url.split_once('?') else {
+        return vec![url.to_owned()];
+    };
+    let pairs: Vec<(&str, &str)> = query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.split_once('=').unwrap_or((part, "")))
+        .collect();
+    let encode_all = pairs
+        .iter()
+        .map(|(key, value)| {
+            // 先解码再统一按 RFC3986 编码：接口签发的链接是混合编码的
+            let key = percent_decode_str(key).decode_utf8_lossy();
+            let value = percent_decode_str(value).decode_utf8_lossy();
+            format!(
+                "{}={}",
+                utf8_percent_encode(&key, RFC3986_SET),
+                utf8_percent_encode(&value, RFC3986_SET)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    // 解码后含 & 或 # 的参数会破坏查询串结构，这种情况下不提供解码变体
+    let decodable = !pairs.iter().any(|(_, value)| {
+        let decoded = percent_decode_str(value).decode_utf8_lossy();
+        decoded.contains('&') || decoded.contains('#')
+    });
+    let mut variants = vec![url.to_owned(), format!("{base}?{encode_all}")];
+    if decodable {
+        let decode_all = pairs
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "{}={}",
+                    percent_decode_str(key).decode_utf8_lossy(),
+                    percent_decode_str(value).decode_utf8_lossy()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        variants.push(format!("{base}?{decode_all}"));
+    }
+    variants.dedup();
+    variants
+}
+
 #[derive(Deserialize)]
 struct DownloadUrl {
     #[serde(default)]
@@ -1316,6 +1414,28 @@ async fn proof_code(local: &LocalFile<'_>, access_token: &str) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_url_variants_cover_encodings() {
+        // 混合编码的链接（credential 裸 /、callback 尾部 %3D）：三种变体覆盖
+        // 服务端重算签名可能采用的编码形式
+        let url = "https://cn-beijing-data.aliyundrive.net/x/y?ap=abc&callback=eyJkYXRhIn0%3D&x-oss-credential=STS.NY2/20261127&x-oss-signature-version=OSS4-HMAC-SHA256";
+        let variants = download_url_variants(url);
+        assert_eq!(variants.len(), 3);
+        assert_eq!(variants[0], url); // 原样
+        // 全量 RFC3986：裸 / 转义为 %2F，%3D 保持
+        assert!(variants[1].contains("x-oss-credential=STS.NY2%2F20261127"));
+        assert!(variants[1].contains("callback=eyJkYXRhIn0%3D"));
+        // 全量解码：裸 / 原样，%3D 解码为 =
+        assert!(variants[2].contains("x-oss-credential=STS.NY2/20261127"));
+        assert!(variants[2].contains("callback=eyJkYXRhIn0="));
+        // 已是统一编码的链接会去重成两种（原样 = 全量编码）
+        let encoded = "https://h/x?callback=eyJkYXRhIn0%3D&x-oss-credential=STS.NY2%2F20261127";
+        assert_eq!(download_url_variants(encoded).len(), 2);
+        // 无查询串的原样返回
+        let plain = download_url_variants("https://host/file");
+        assert_eq!(plain, vec!["https://host/file".to_owned()]);
+    }
 
     #[test]
     fn part_layout() {

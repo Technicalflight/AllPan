@@ -8,6 +8,8 @@ export interface CredentialField {
   placeholder?: string;
   help?: string;
   secret?: boolean;
+  /** 可选字段：留空不校验也不进凭据（如 OneDrive 的区域、139 的 Cookie 备选） */
+  optional?: boolean;
 }
 
 export interface DriveKindMeta {
@@ -134,11 +136,14 @@ export const DRIVE_KINDS: Record<DriveKind, DriveKindMeta> = {
     rootFid: "/",
     defaultTotal: 0,
     fields: [
+      { key: "account", label: "账号", placeholder: "手机号", help: "密码登录走官网同款接口；也可以只填 Cookie" },
+      { key: "password", label: "密码", secret: true },
       {
         key: "cookie",
         label: "Cookie",
         secret: true,
-        help: "登录 yun.139.com 后按 F12 打开「网络」，刷新页面，点开任意一个请求，复制请求标头里 Cookie 的整行值（必须包含 authorization）",
+        optional: true,
+        help: "密码登录或 Cookie 二选一；Cookie 方式要包含 authorization（yun.139.com 登录后 F12 复制）",
       },
     ],
   },
@@ -151,6 +156,51 @@ export const DRIVE_KINDS: Record<DriveKind, DriveKindMeta> = {
     get fields() {
       return DRIVE_KINDS.xunlei.fields;
     },
+  },
+  tianyi: {
+    kind: "tianyi",
+    label: "天翼云盘",
+    rootFid: "-11",
+    defaultTotal: 0,
+    fields: [
+      { key: "account", label: "账号", placeholder: "手机号 / 邮箱 / 别名（189.cn 的天翼账号）" },
+      { key: "password", label: "密码", secret: true },
+    ],
+  },
+  onedrive: {
+    kind: "onedrive",
+    label: "OneDrive",
+    rootFid: "root",
+    defaultTotal: 5 * GB,
+    fields: [
+      {
+        key: "refreshToken",
+        label: "Refresh Token",
+        secret: true,
+        help: "一般用「授权登录」即可；手动粘贴令牌适合高级用户（个人版/企业版均可）",
+      },
+      {
+        key: "region",
+        label: "账号区域",
+        placeholder: "global",
+        optional: true,
+        help: "世纪互联版（21Vianet）填 cn；国际版留空即可。授权登录只支持国际版",
+      },
+    ],
+  },
+  gdrive: {
+    kind: "gdrive",
+    label: "Google Drive",
+    rootFid: "root",
+    defaultTotal: 15 * GB,
+    fields: [
+      {
+        key: "refreshToken",
+        label: "Refresh Token",
+        secret: true,
+        help: "一般用「授权登录」即可；手动粘贴令牌适合高级用户",
+      },
+    ],
   },
   webdav: {
     kind: "webdav",

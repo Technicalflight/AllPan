@@ -85,7 +85,28 @@ impl C139 {
         let raw = credentials.get("cookie").map(|s| s.trim()).unwrap_or_default();
         let raw = raw.strip_prefix("Cookie:").unwrap_or(raw).trim();
         if raw.is_empty() {
-            return Err(AppError::Invalid("请填写移动云盘的 Cookie".into()));
+            // 没有 Cookie 时走官网密码登录（thirdlogin 协议，主世界抓包实测）
+            let account = credentials.get("account").map(|s| s.trim()).filter(|s| !s.is_empty());
+            let password = credentials.get("password").map(|s| s.as_str()).filter(|s| !s.is_empty());
+            let (Some(account), Some(password)) = (account, password) else {
+                return Err(AppError::Invalid("请填写移动云盘的 Cookie，或账号密码".into()));
+            };
+            let (authorization, cookie) = password_login(&http, account, password).await?;
+            let drive = Self {
+                http,
+                account: account.to_owned(),
+                skey: cookie_value(&cookie, "skey"),
+                device_id: uuid::Uuid::new_v4().simple().to_string(),
+                cookie: if authorization_from(&cookie).is_some() && cookie.contains("authorization") {
+                    cookie
+                } else {
+                    String::new()
+                },
+                authorization,
+            };
+            // 登录时就列一次根目录，确认凭据可用
+            drive.list_page("/", None, false).await?;
+            return Ok(drive);
         }
         let authorization = authorization_from(raw).ok_or_else(|| {
             AppError::Invalid("Cookie 里没有 authorization，请确认复制的是已登录 yun.139.com 页面的 Cookie".into())
@@ -164,6 +185,11 @@ impl C139 {
             return Ok(value.get("data").cloned().unwrap_or(Value::Null));
         }
         if code == "04000005" || status == reqwest::StatusCode::UNAUTHORIZED {
+            // 打出网关的原始拒绝码：未知路由和登录失效在这里长得一样，需要区分
+            eprintln!(
+                "[allpan] 移动云盘请求被拒（HTTP {status}）：{}",
+                String::from_utf8_lossy(&bytes).chars().take(300).collect::<String>()
+            );
             return Err(AppError::Auth("移动云盘登录已失效，请重新复制 Cookie".into()));
         }
         let message = value.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or("接口返回错误");
@@ -211,7 +237,8 @@ impl C139 {
         Ok(all)
     }
 
-    /// 提交异步任务（移动 / 复制 / 删除）并等它结束
+    /// 提交异步任务（移动 / 复制 / 删除 / 回收站操作）并等它结束；
+    /// 网页版这些请求只带 authorization + 签名头，不带 Cookie
     async fn run_task(&self, path: &str, body: Value, action: &str) -> Result<()> {
         let data = self.post(&format!("{API}{path}"), &body, false).await?;
         let Some(task_id) = data.get("taskId").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
@@ -230,6 +257,17 @@ impl C139 {
             }
         }
         Err(AppError::Api(format!("移动云盘{action}任务仍在处理中，请稍后刷新查看")))
+    }
+
+    /// 回收站写操作的端点没有权威参照（恢复 / 彻底删除的路径名逐个试）；
+    /// 网关对不存在的路由也回登录失效样式的错误，所以全部候选试完再报最后一个错误
+    /// 回收站写操作的端点（来自网页版回收站抓包）：
+    /// 恢复 = recyclebin/batchRestore；彻底删除 = file/batchDelete（与 batchTrash 相对）
+    async fn recyclebin_action(&self, path: &str, fids: &[String], action_label: &str) -> Result<()> {
+        if fids.is_empty() {
+            return Ok(());
+        }
+        self.run_task(path, json!({ "fileIds": fids }), action_label).await
     }
 
     async fn file_type(&self, fid: &str) -> Result<bool> {
@@ -673,20 +711,78 @@ impl Drive for C139 {
         self.run_task("/file/batchCopy", json!({ "fileIds": fids, "toParentFileId": target_fid }), "复制").await
     }
 
+    /// 回收站列表：hcy 的 recyclebin 家族和 batchTrash 同族（body 形态待真实响应校准）
     async fn list_trash(&self) -> Result<Vec<DriveFile>> {
-        Err(AppError::Unsupported("移动云盘回收站"))
+        let body = json!({
+            "commonAccountInfo": { "account": self.account, "accountType": 1 },
+            "pageInfo": { "pageSize": 100, "pageCursor": "" },
+        });
+        let data = self.post(&format!("{API}/recyclebin/list"), &body, false).await?;
+        // 实测响应：键名 items，条目 {fileId(字符串), name, type: "file"|"folder", size, trashedAt}
+        let items = match data {
+            Value::Array(list) => list,
+            Value::Object(_) => ["items", "fileList", "list", "recycleList"]
+                .iter()
+                .find_map(|key| data.get(*key).and_then(Value::as_array))
+                .cloned()
+                .unwrap_or_else(|| {
+                    eprintln!(
+                        "[allpan] 移动云盘回收站列表的键名未知：{}",
+                        serde_json::to_string(&data).unwrap_or_default().chars().take(400).collect::<String>()
+                    );
+                    Vec::new()
+                }),
+            _ => Vec::new(),
+        };
+        let files: Vec<DriveFile> = items
+            .iter()
+            .filter_map(|entry| {
+                let fid = entry
+                    .get("fileId")
+                    .or_else(|| entry.get("fileID"))
+                    .or_else(|| entry.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| entry.get("fileId").or_else(|| entry.get("id")).and_then(as_u64).map(|v| v.to_string()))?;
+                let name = entry
+                    .get("name")
+                    .or_else(|| entry.get("fileName"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未命名")
+                    .to_owned();
+                // 实测：type 是 "file" / "folder"
+                let is_dir = entry.get("type").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("folder"))
+                    || entry.get("isFolder").and_then(as_u64) == Some(1);
+                let size = entry.get("size").and_then(as_u64).or_else(|| entry.get("fileSize").and_then(as_u64));
+                // 回收站页面的列是删除时间：优先 trashedAt
+                let time = entry
+                    .get("trashedAt")
+                    .or_else(|| entry.get("lastReviseTime"))
+                    .or_else(|| entry.get("updateTime"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.chars().take(16).collect::<String>());
+                Some(DriveFile { fid, name, is_dir, size: if is_dir { None } else { size }, time })
+            })
+            .collect();
+        Ok(files)
     }
 
-    async fn restore(&self, _fids: &[String]) -> Result<()> {
-        Err(AppError::Unsupported("移动云盘回收站"))
+    /// 从回收站恢复到原位置；端点路径名待验证，逐个候选尝试
+    async fn restore(&self, fids: &[String]) -> Result<()> {
+        self.recyclebin_action("/recyclebin/batchRestore", fids, "恢复").await
     }
 
-    async fn delete_forever(&self, _fids: &[String]) -> Result<()> {
-        Err(AppError::Unsupported("移动云盘回收站"))
+    /// 彻底删除走的是 file/batchDelete（与「移入回收站」的 recyclebin/batchTrash 相对）
+    async fn delete_forever(&self, fids: &[String]) -> Result<()> {
+        self.recyclebin_action("/file/batchDelete", fids, "彻底删除").await
     }
 
     async fn empty_trash(&self) -> Result<()> {
-        Err(AppError::Unsupported("移动云盘回收站"))
+        // 没有一键清空的端点就逐项彻底删除
+        let all = self.list_trash().await?;
+        let fids: Vec<String> = all.into_iter().map(|f| f.fid).collect();
+        self.delete_forever(&fids).await
     }
 
     async fn open_share(&self, share_id: &str, code: Option<&str>) -> Result<OpenedShare> {
@@ -1060,6 +1156,199 @@ async fn sha256_file(src: &Path, ctx: &UploadCtx) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+// ---------- 密码登录（官网登录面板协议，主世界抓包实测还原） ----------
+
+/// 登录端点：user-njs 域，body/response 都是 wire 层密文
+const LOGIN_URL: &str = "https://user-njs.yun.139.com/user/thirdlogin";
+/// wire 层静态密钥（AES-256-CBC，随机 IV 前置；与 AESKey/encryptMsg 体系无关）
+const LOGIN_WIRE_KEY: &[u8; 32] = b"UqEZkrjCKfa02pP6jntzFmkzOz86zHUC";
+const LOGIN_VERSION: &str = "mCloud_4.3.0_536";
+const LOGIN_MCLOUD_VERSION: &str = "7.18.3";
+
+/// AES-256-CBC + PKCS7（手写 CBC：已有 aes 依赖，块模式十几行，不为此加 crate）
+fn login_cbc_encrypt(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let cipher = aes::Aes256::new(GenericArray::from_slice(key));
+    let pad = 16 - plaintext.len() % 16;
+    let mut buf = plaintext.to_vec();
+    buf.extend(std::iter::repeat_n(pad as u8, pad));
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(iv);
+    for chunk in buf.chunks_mut(16) {
+        for (i, b) in chunk.iter_mut().enumerate() {
+            *b ^= prev[i];
+        }
+        let mut block = GenericArray::clone_from_slice(chunk);
+        cipher.encrypt_block(&mut block);
+        chunk.copy_from_slice(&block);
+        prev.copy_from_slice(&block);
+    }
+    buf
+}
+
+/// 对应解密；密文长度不对或填充非法时报错
+fn login_cbc_decrypt(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+        return Err(AppError::Api("移动云盘登录响应的密文长度异常".into()));
+    }
+    let cipher = aes::Aes256::new(GenericArray::from_slice(key));
+    let mut plain = ciphertext.to_vec();
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(iv);
+    for chunk in plain.chunks_mut(16) {
+        // CBC 解密的下一块 IV 是"上一块密文"——先留底再覆盖
+        let ct_block = GenericArray::clone_from_slice(chunk);
+        let mut block = ct_block;
+        cipher.decrypt_block(&mut block);
+        for (i, b) in block.iter_mut().enumerate() {
+            *b ^= prev[i];
+        }
+        chunk.copy_from_slice(&block);
+        prev.copy_from_slice(&ct_block);
+    }
+    let pad = *plain.last().unwrap_or(&0) as usize;
+    if pad == 0 || pad > 16 || plain.len() < pad {
+        return Err(AppError::Api("移动云盘登录响应的填充无效".into()));
+    }
+    plain.truncate(plain.len() - pad);
+    Ok(plain)
+}
+
+/// wire 层：base64(随机 IV(16) || AES-256-CBC 密文)
+fn login_encrypt(plaintext: &str) -> Result<String> {
+    let mut iv = [0u8; 16];
+    getrandom::fill(&mut iv).expect("系统随机源不可用");
+    let ct = login_cbc_encrypt(LOGIN_WIRE_KEY, &iv, plaintext.as_bytes());
+    let mut out = iv.to_vec();
+    out.extend_from_slice(&ct);
+    Ok(base64::engine::general_purpose::STANDARD.encode(out))
+}
+
+fn login_decrypt(b64: &str) -> Result<String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|_| AppError::Api("移动云盘登录响应不是合法的密文".into()))?;
+    if raw.len() < 32 {
+        return Err(AppError::Api("移动云盘登录响应的密文过短".into()));
+    }
+    let (iv, ct) = raw.split_at(16);
+    let plain = login_cbc_decrypt(LOGIN_WIRE_KEY, iv, ct)?;
+    Ok(String::from_utf8_lossy(&plain).into_owned())
+}
+
+fn random_code(len: usize) -> String {
+    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut buf = vec![0u8; len];
+    getrandom::fill(&mut buf).expect("系统随机源不可用");
+    buf.iter().map(|b| ALPHABET[(b % 62) as usize] as char).collect()
+}
+
+/// 官网 getSecInfo：SHA1("fetion.com.cn:" + 密码).toUpperCase()
+fn login_secinfo(password: &str) -> String {
+    use sha1::Sha1;
+    let mut hasher = Sha1::new();
+    hasher.update(format!("fetion.com.cn:{password}").as_bytes());
+    hex::encode(hasher.finalize()).to_uppercase()
+}
+
+/// 登录载荷：键序与官网一致（mcloud-sign 基于这段明文计算）
+fn login_payload_json(account: &str, password: &str, random: &str) -> String {
+    let esc = |s: &str| serde_json::to_string(s).expect("字符串转义不会失败");
+    format!(
+        r#"{{"msisdn":{},"random":{},"dycpwd":{},"cpid":292,"clienttype":670,"version":"{}","pintype":9,"secinfo":"{}","verType":2,"loginMode":"0","extInfo":{{"ifOpenAccount":"0"}}}}"#,
+        esc(account),
+        esc(random),
+        esc(password),
+        LOGIN_VERSION,
+        login_secinfo(password)
+    )
+}
+
+/// 收集响应里所有 Set-Cookie 的名值对（原样值，含 Basic 前缀的 authorization）
+fn collect_login_cookies(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for value in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(line) = value.to_str() else { continue };
+        let Some((k, v)) = line.split(';').next().and_then(|p| p.split_once('=')) else { continue };
+        out.push((k.trim().to_owned(), v.trim().to_owned()));
+    }
+    out
+}
+
+/// 密码登录：thirdlogin → 解密响应 → 换 authorization。
+/// 成功返回 (authorization, cookie 行)；失败把服务端业务消息透传出来
+async fn password_login(http: &reqwest::Client, account: &str, password: &str) -> Result<(String, String)> {
+    let body_json = login_payload_json(account, password, &random_code(16));
+    let body = login_encrypt(&body_json)?;
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let msg_id = random_code(16);
+    let sign = cal_sign(&body_json, &ts, &msg_id);
+    let response = http
+        .post(LOGIN_URL)
+        .header(reqwest::header::USER_AGENT, UA)
+        .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
+        .header(reqwest::header::CONTENT_TYPE, "application/json;charset=UTF-8")
+        .header("CMS-DEVICE", "default")
+        .header("INNER-HCY-ROUTER-HTTPS", "1")
+        .header("X-Deviceinfo", DEVICE_INFO)
+        .header("caller", "web")
+        .header("hcy-cool-flag", "1")
+        .header("mcloud-channel", "1000101")
+        .header("mcloud-client", "10701")
+        .header("mcloud-route", "001")
+        .header("mcloud-version", LOGIN_MCLOUD_VERSION)
+        .header("mcloud-sign", format!("{ts},{msg_id},{sign}"))
+        .header("x-SvcType", "1")
+        .header("x-huawei-channelSrc", CHANNEL_SOURCE)
+        .header("x-inner-ntwk", "2")
+        .header("x-m4c-caller", "PC")
+        .header("x-m4c-src", "10002")
+        .header("x-yun-api-version", "v1")
+        .header("x-yun-app-channel", CHANNEL_SOURCE)
+        .header("x-yun-channel-source", CHANNEL_SOURCE)
+        .header("x-yun-client-info", CLIENT_INFO)
+        .header("x-yun-module-type", "100")
+        .header("x-yun-svc-type", "1")
+        .body(body)
+        .send()
+        .await?;
+    let status = response.status();
+    let set_cookies = collect_login_cookies(response.headers());
+    let text = response.text().await?;
+    let plain = login_decrypt(&text)?;
+    let value: Value = serde_json::from_str(&plain).map_err(|_| {
+        eprintln!("[allpan] 139 密码登录响应解密后无法解析（HTTP {}）：{:.300}", status.as_u16(), plain);
+        AppError::Api(format!("移动云盘登录失败：响应无法解析（HTTP {}）", status.as_u16()))
+    })?;
+    let success = value.get("success").and_then(Value::as_bool).unwrap_or(false);
+    if !success {
+        let message = value.get("message").and_then(Value::as_str).unwrap_or("未知原因");
+        let code = value.get("code").and_then(Value::as_str).unwrap_or_default();
+        return Err(AppError::Invalid(format!("移动云盘登录失败：{message}（code {code}）")));
+    }
+    let data = value.get("data").cloned().unwrap_or(Value::Null);
+    // authorization 优先取登录响应的 Set-Cookie，其次 data 里的 token 字段
+    // （authorization = "Basic base64(pc:账号:token)"，与网页版 Cookie 同构）
+    let cookie_line = set_cookies
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let authorization = authorization_from(&cookie_line).or_else(|| {
+        ["token", "authToken", "accessToken"]
+            .iter()
+            .find_map(|k| data.pointer(&format!("/data/{k}")).and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .map(|token| {
+                let raw = format!("pc:{account}:{token}");
+                format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw.as_bytes()))
+            })
+    });
+    let Some(authorization) = authorization else {
+        eprintln!("[allpan] 139 密码登录成功但没拿到登录态：{:.400}", plain);
+        return Err(AppError::Auth("移动云盘登录成功但没有拿到登录态，请改用 Cookie 方式".into()));
+    };
+    Ok((authorization, cookie_line))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,6 +1364,40 @@ mod tests {
         assert_eq!(cookie_value(&cookie, "skey").as_deref(), Some("sk1"));
         assert_eq!(authorization_from(&format!("Basic {token}")).unwrap(), auth);
         assert!(authorization_from("a=1; b=2").is_none());
+    }
+
+    #[test]
+    fn login_wire_roundtrip() {
+        let plain = r#"{"msisdn":"13800138000","random":"BFT8KFOJVFWZNKUJ"}"#;
+        let body = login_encrypt(plain).unwrap();
+        assert_eq!(login_decrypt(&body).unwrap(), plain);
+    }
+
+    #[test]
+    fn login_wire_decrypt_captured_body() {
+        // 主世界抓包的真实 thirdlogin 请求体（假账号 13800138000 的密码登录），
+        // 用还原的 wire 密钥解密必须还原出官方登录面板的明文 JSON——协议锁死
+        let body = "0b2AodjIflk9pz6hmcPcflN+lkDnedlwMeN+SUef+t4s36X9UF3rBSIWKvPgz208R0+/EGfJCHBB9xHnUg8eXk7gv0VPwbPsAg4FZGcJBugExrL6dKtcy5S/HZ9jAJLpAc+8G6usEmSz3Kq0oM8nlaNHtEaiznfhahO8aOATEgkOBbqLfEUWKV6FhHofS+SFk3/sZDIMp+ghabsEs2rv+AVT2UI6uEQZmcuf4V1lqwb0Piqle1W+XEUU+VH6PoH2a5s8QY0bSVf9YmK5AmH0ybqNFXENkfNkLhpNhIgQ/0GLjXbqubXiAuFijgfG6+zEBZg+61adt06POI8Mmde4zeRnwYpDND0YXsAzJE6MQ/VoyqDGkCZVVHSmvxvGrRPi";
+        let plain = login_decrypt(body).unwrap();
+        assert!(plain.contains(r#""msisdn":"13800138000""#), "解密结果：{plain}");
+        assert!(plain.contains(r#""verType":2"#));
+    }
+
+    #[test]
+    fn login_sign_matches_captured_header() {
+        // 抓包请求的 mcloud-sign 第三段必须能由明文重算出来（getNewSign 算法锁死）
+        let plain = r#"{"msisdn":"13800138000","random":"BFT8KFOJVFWZNKUJ","dycpwd":"AllpanProbe123","cpid":292,"clienttype":670,"version":"mCloud_4.3.0_536","pintype":9,"secinfo":"58AD808352679B9784A0025BFC58606E22E5A114","verType":2,"loginMode":"0","extInfo":{"ifOpenAccount":"0"}}"#;
+        let sign = cal_sign(plain, "2026-11-28 15:36:29", "T7Wf1rF3uvgWbkNz");
+        assert_eq!(sign, "18C8E487F6E5B05A4664AEAA19CB3AC6");
+    }
+
+    #[test]
+    fn login_secinfo_formula() {
+        // 官网 getSecInfo = SHA1("fetion.com.cn:" + 密码).toUpperCase()（抓包验证）
+        assert_eq!(
+            login_secinfo("AllpanProbe123"),
+            "58AD808352679B9784A0025BFC58606E22E5A114"
+        );
     }
 
     #[test]
@@ -1114,5 +1437,25 @@ mod tests {
         assert_ne!(a, cal_sign(body, "2026-01-01 00:00:01", "abcdefghijklmnop"));
         let header = sign_header(body);
         assert_eq!(header.split(',').count(), 3);
+    }
+
+    /// 实测端到端：ALLPAN_LIVE_TESTS=1 时用假凭据打真实 thirdlogin。
+    /// 服务端返回业务错误「密码错误」即证明我们的头/签名/wire 加密被协议完全接受；
+    /// 若请求构造有缺陷会得到协议层错误（解密失败/签名无效），测试就会失败
+    #[test]
+    fn live_password_login_protocol_accepted() {
+        if std::env::var("ALLPAN_LIVE_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("test runtime");
+        let http = reqwest::Client::new();
+        let result = rt.block_on(password_login(&http, "13800138000", "AllpanLiveProbe9x"));
+        match result {
+            Err(AppError::Invalid(message)) => {
+                assert!(message.contains("密码错误"), "期望业务错误「密码错误」，得到：{message}");
+            }
+            Err(other) => panic!("期望业务层「密码错误」，得到其他错误：{other}"),
+            Ok(_) => panic!("假凭据不应该登录成功"),
+        }
     }
 }

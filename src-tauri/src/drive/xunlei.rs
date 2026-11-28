@@ -59,8 +59,8 @@ const APP_PACKAGE_NAME: &str = "com.xunlei.downloadprovider";
 const APP_UA: &str = "ANDROID-com.xunlei.downloadprovider/8.31.0.9726 netWorkType/5G appid/40 \
 deviceName/Xiaomi_M2004j7ac deviceModel/M2004J7AC OSVersion/12 protocolVersion/301";
 const LOGIN_SDK_UA: &str = "android-ok-http-client/xl-acc-sdk/version-5.1.3.513006";
-/// 网页通道凭据（pan API 的验证码）
-const WEB_CLIENT_ID: &str = "Xqp0kJBXWhwaTpB6";
+/// 网页通道凭据（pan API 的验证码）；浏览器导入的刷新令牌属于这一通道，刷新时要用它
+pub(crate) const WEB_CLIENT_ID: &str = "Xqp0kJBXWhwaTpB6";
 const WEB_CLIENT_VERSION: &str = "1.93.10";
 const WEB_SIGN_HOST: &str = "pan.xunlei.com";
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
@@ -146,9 +146,11 @@ impl Xunlei {
             .filter(|s| !s.is_empty());
         if let Some(refresh) = refresh {
             let stored_device = credentials.get("deviceId").map(|s| s.trim()).filter(|s| !s.is_empty());
-            let Some(device_id) = stored_device else {
+            let Some(stored_device) = stored_device else {
                 return Err(AppError::Auth("缺少设备标识，请删除后重新添加迅雷网盘".into()));
             };
+            // 早期浏览器导入存的是 devicesign 整串（wdi10.<32hex><32hex>），剥出裸设备 id 自愈
+            let device_id = web_devicesign_device_id(stored_device);
             let peer_id = credentials
                 .get("peerId")
                 .map(|s| s.trim().to_owned())
@@ -168,6 +170,32 @@ impl Xunlei {
                 user_id: Mutex::default(),
             };
             *drive.refresh_token.lock().expect("token lock") = refresh.to_owned();
+            // 浏览器导入的凭据带着还没过期的 access token：直接种子，不在导入瞬间消耗
+            // 刷新令牌（网页端的刷新令牌是轮换制，刷新一次浏览器里存的那份就作废了）。
+            // 种子已过期就直接刷新一次：失败会在导入时报错，而不是留一个点了才炸的账号
+            let access_valid = match (
+                credentials.get("accessToken").map(|s| s.trim()).filter(|s| !s.is_empty()),
+                credentials.get("expiresAt").map(|s| s.trim()),
+            ) {
+                (Some(access), Some(expires_at)) => chrono::DateTime::parse_from_rfc3339(expires_at)
+                    .map(|at| at > chrono::Utc::now())
+                    .unwrap_or(false)
+                    .then_some(access.to_owned()),
+                _ => None,
+            };
+            if let Some(access) = access_valid {
+                *drive.access_token.lock().expect("token lock") = access.clone();
+                let user_id = credentials
+                    .get("userId")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| jwt_sub(&access));
+                if let Some(id) = user_id {
+                    *drive.user_id.lock().expect("user lock") = id;
+                }
+                drive.save_credentials();
+                return Ok(drive);
+            }
             drive.refresh_tokens().await?;
             return Ok(drive);
         }
@@ -454,11 +482,26 @@ impl Xunlei {
         Ok(())
     }
 
-    /// refresh_token 换新 access/refresh（App 通道标准 OAuth 刷新）
+    /// refresh_token 换新 access/refresh；浏览器导入的令牌属于网页通道，用它的 client 刷新
     async fn refresh_tokens(&self) -> Result<()> {
         let refresh_token = self.refresh_token.lock().expect("token lock").clone();
         if refresh_token.is_empty() {
             return Err(AppError::Auth("没有保存的刷新令牌，请重新添加网盘".into()));
+        }
+        let client_id = self
+            .credentials
+            .get("clientId")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(APP_CLIENT_ID);
+        // 网页通道不传 client_secret（实测可刷新）；App 通道才需要
+        let mut payload = json!({
+            "client_id": client_id,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        });
+        if client_id == APP_CLIENT_ID {
+            payload["client_secret"] = json!(APP_CLIENT_SECRET);
         }
         let response = self
             .http
@@ -466,23 +509,37 @@ impl Xunlei {
             .header(reqwest::header::USER_AGENT, APP_UA)
             .header(reqwest::header::ACCEPT, "application/json;charset=UTF-8")
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header("X-Client-Id", APP_CLIENT_ID)
+            .header("X-Client-Id", client_id)
             .header("X-Device-Id", self.device_id.as_str())
             .header("X-Client-Version", APP_CLIENT_VERSION)
-            .json(&json!({
-                "client_id": APP_CLIENT_ID,
-                "client_secret": APP_CLIENT_SECRET,
-                "refresh_token": refresh_token,
-                "grant_type": "refresh_token",
-            }))
+            .json(&payload)
             .send()
             .await?;
-        let tokens: TokenResponse = response.json().await?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        // 把服务端的真实原因透传出来；invalid_grant 多半是刷新令牌已被轮换/吊销
+        // （网页端令牌轮换制：用过一次，浏览器里存的那份就失效了）。不回显 description，
+        // 里面会带令牌本身
+        if let Some(error) = value.get("error").and_then(Value::as_str)
+            && !error.is_empty()
+            && error != "success"
+        {
+            let hint = if client_id != APP_CLIENT_ID {
+                "网页端登录态可能已在浏览器里刷新过：重新打开 pan.xunlei.com 后再次导入，或删除后用账号密码登录"
+            } else {
+                "请删除后重新添加迅雷网盘"
+            };
+            return Err(AppError::Auth(format!("迅雷刷新登录态失败（{error}）：{hint}")));
+        }
+        let tokens: TokenResponse = serde_json::from_value(value).map_err(|e| {
+            AppError::Internal(format!("迅雷刷新登录态的响应无法识别（HTTP {status}，{e}）"))
+        })?;
         let access = tokens
             .access_token
             .or(tokens.access_token_alt)
             .filter(|t| !t.is_empty())
-            .ok_or_else(|| AppError::Auth("刷新令牌已失效，请重新添加网盘".into()))?;
+            .ok_or_else(|| AppError::Auth("迅雷刷新登录态失败：没有返回 access token，请重新添加网盘".into()))?;
         // 用刷新令牌恢复登录时 user_id 原本一直是空的；验证码 meta 不带 user_id，
         // 读接口不在意，上传建任务会判“验证码无效”
         let user_id = tokens
@@ -498,6 +555,8 @@ impl Xunlei {
         if let Some(refresh) = tokens.refresh_token.filter(|t| !t.is_empty()) {
             *self.refresh_token.lock().expect("token lock") = refresh;
         }
+        // 轮换后的 refresh token 立刻回写凭据，重启后才能继续续期
+        self.save_credentials();
         // 换新后验证码缓存作废
         self.web_captcha.lock().expect("captcha lock").clear();
         self.save_credentials();
@@ -1314,6 +1373,16 @@ fn web_captcha_sign(device_id: &str, ts_ms: i64) -> String {
         h = hex(&Md5::digest(format!("{h}{salt}").as_bytes()));
     }
     format!("1.{h}")
+}
+
+/// 浏览器的 deviceid 是 devicesign 字符串（wdi10.<32hex 设备id><32hex 校验>）；
+/// captcha 签名链和 API 头用的是裸设备 id，传整串会被拒（invalid captcha_sign）
+fn web_devicesign_device_id(value: &str) -> &str {
+    if value.len() == 70 && value.starts_with("wdi10.") {
+        &value[6..38]
+    } else {
+        value
+    }
 }
 
 #[async_trait]

@@ -2,14 +2,17 @@ mod alipan;
 pub mod alipan_qr;
 mod baidu;
 mod c139;
+mod google;
 mod guangya;
 mod lanzou;
 mod lanzou_classic;
 mod lanzou_pc;
+mod onedrive;
 mod pan115;
 mod pan115_crypto;
 mod pan123;
 mod quark;
+mod tianyi;
 pub mod sms_login;
 pub mod web_qr;
 mod webdav;
@@ -43,6 +46,12 @@ pub enum DriveKind {
     Xunlei,
     C139,
     Guangya,
+    /// 天翼云盘（cloud.189.cn，主站已迁移到 cloud.dlife.cn）
+    Tianyi,
+    /// OneDrive（Microsoft Graph，浏览器 OAuth 授权登录）
+    Onedrive,
+    /// Google Drive（浏览器 OAuth 授权登录）
+    Gdrive,
     Webdav,
     Local,
 }
@@ -61,6 +70,9 @@ impl DriveKind {
             Self::Xunlei => "xunlei",
             Self::C139 => "c139",
             Self::Guangya => "guangya",
+            Self::Tianyi => "tianyi",
+            Self::Onedrive => "onedrive",
+            Self::Gdrive => "gdrive",
             Self::Webdav => "webdav",
             Self::Local => "local",
         }
@@ -79,6 +91,9 @@ impl DriveKind {
             Self::Xunlei => "迅雷云盘",
             Self::C139 => "移动云盘",
             Self::Guangya => "光鸭云盘",
+            Self::Tianyi => "天翼云盘",
+            Self::Onedrive => "OneDrive",
+            Self::Gdrive => "Google Drive",
             Self::Webdav => "WebDAV",
             Self::Local => "本地磁盘",
         }
@@ -98,6 +113,9 @@ impl DriveKind {
             Self::Xunlei => "0",
             Self::C139 => "/",
             Self::Guangya => "root",
+            Self::Tianyi => "-11",
+            Self::Onedrive => "root",
+            Self::Gdrive => "root",
             Self::Webdav => "/",
             Self::Local => "",
         }
@@ -255,7 +273,7 @@ pub async fn connect(
 ) -> Result<Arc<dyn Drive>> {
     match kind {
         DriveKind::Alipan => Ok(Arc::new(alipan::Alipan::login(http, account_id, credentials).await?)),
-        DriveKind::Baidu => Ok(Arc::new(baidu::Baidu::login(http, &credentials).await?)),
+        DriveKind::Baidu => Ok(Arc::new(baidu::Baidu::login(http, account_id, &credentials).await?)),
         DriveKind::Quark => Ok(Arc::new(quark::Quark::login(http, &credentials, &quark::QUARK)?)),
         DriveKind::Uc => Ok(Arc::new(quark::Quark::login(http, &credentials, &quark::UC)?)),
         DriveKind::Pan115 => Ok(Arc::new(pan115::Pan115::login(http, &credentials).await?)),
@@ -265,6 +283,9 @@ pub async fn connect(
         DriveKind::Xunlei => Ok(Arc::new(xunlei::Xunlei::login(http, account_id, &credentials).await?)),
         DriveKind::C139 => Ok(Arc::new(c139::C139::login(http, &credentials).await?)),
         DriveKind::Guangya => Ok(Arc::new(guangya::GuangYa::login(http, account_id, &credentials).await?)),
+        DriveKind::Tianyi => Ok(Arc::new(tianyi::Tianyi::login(http, &credentials).await?)),
+        DriveKind::Onedrive => Ok(Arc::new(onedrive::OneDrive::login(http, account_id, &credentials).await?)),
+        DriveKind::Gdrive => Ok(Arc::new(google::GoogleDrive::login(http, account_id, &credentials).await?)),
         DriveKind::Webdav => Ok(Arc::new(webdav::WebDav::login(http, &credentials).await?)),
         DriveKind::Local => Err(AppError::Unsupported(kind.label())),
     }
@@ -415,6 +436,15 @@ pub mod lenient {
             Value::String(s) if !s.is_empty() => Some(s),
             Value::Number(n) => Some(n.to_string()),
             _ => None,
+        })
+    }
+
+    /// String：null / 缺失 / 其他类型 → 空串（部分网盘对同一字段时而给值时而给 null）
+    pub fn string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        Ok(match Value::deserialize(d)? {
+            Value::String(s) => s,
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
         })
     }
 }

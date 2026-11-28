@@ -8,7 +8,7 @@ export interface DriveFile {
   time: string | null;
 }
 
-export type DriveKind = "alipan" | "baidu" | "pan115" | "pan123" | "quark" | "uc" | "lanzou" | "lanzouclassic" | "xunlei" | "c139" | "guangya" | "webdav" | "local";
+export type DriveKind = "alipan" | "baidu" | "pan115" | "pan123" | "quark" | "uc" | "lanzou" | "lanzouclassic" | "xunlei" | "c139" | "guangya" | "tianyi" | "onedrive" | "gdrive" | "webdav" | "local";
 
 export interface DriveAccount {
   id: string;
@@ -46,6 +46,9 @@ export interface TransferTask {
 
 export type ViewMode = "list" | "grid";
 
+/** 点窗口关闭按钮时：每次询问、隐藏到托盘后台运行、直接退出 */
+export type CloseAction = "ask" | "tray" | "exit";
+
 export interface AppSettings {
   downloadDir: string;
   maxConcurrent: number;
@@ -56,6 +59,7 @@ export interface AppSettings {
   /** 传输完成或失败时发系统通知（窗口在前台时不发） */
   notify: boolean;
   confirmDelete: boolean;
+  closeAction: CloseAction;
   viewMode: ViewMode;
 }
 
@@ -65,4 +69,5 @@ export type AppView =
   | { type: "transfers" }
   | { type: "settings" }
   | { type: "shareLink" }
-  | { type: "hub" };
+  | { type: "hub" }
+  | { type: "mcp" };

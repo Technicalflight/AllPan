@@ -132,10 +132,42 @@ export interface HubKeys {
   readerKey: string;
 }
 
+/** 集中盘内置 MCP 服务的工具、提示词和资源，见 src-tauri/src/hub/mcp.rs */
+export interface McpCatalog {
+  protocolVersion: string;
+  tools: { name: string; title: string; description: string; admin: boolean; destructive: boolean }[];
+  prompts: { name: string; title: string; description: string }[];
+  resources: { uri: string; title: string; description: string }[];
+}
+
 export interface HubStatus {
   running: boolean;
   urls: string[];
   error: string | null;
+}
+
+/** 从本机 Chrome / Edge 找到的候选网盘账号；source=cookie 时 cookie 是完整的请求头值 */
+export interface BrowserCookieEntry {
+  browser: string;
+  profile: string;
+  kind: DriveKind;
+  /** "cookie" = 网站登录 Cookie；"token" = localStorage 里的刷新令牌 */
+  source: "cookie" | "token";
+  /** Cookie 条目的完整请求头值；令牌条目为空 */
+  cookie: string;
+  names: string[];
+  /** 添加账号用的凭据：Cookie 条目是 {cookie}，令牌条目是 {refreshToken, ...} */
+  credentials: Record<string, string>;
+  /** 新版应用级加密、解不开而跳过的条数 */
+  undecryptable: number;
+}
+
+export interface BrowserImportScan {
+  entries: BrowserCookieEntry[];
+  /** 浏览器层面的问题（没装、数据库占用、密钥读不出） */
+  notes: string[];
+  /** 正在运行、锁着 Cookie 数据库的浏览器（Chrome / Edge），需要先关闭再重新扫描 */
+  busy: string[];
 }
 
 export const api = {
@@ -146,18 +178,27 @@ export const api = {
   hubStart: () => call<HubStatus>("hub_start"),
   hubStop: () => call<HubStatus>("hub_stop"),
   hubStatus: () => call<HubStatus>("hub_status"),
+  hubMcpCatalog: () => call<McpCatalog>("hub_mcp_catalog"),
   /** 网盘官网图标的 data URL，后端抓取并缓存 */
   driveIcon: (kind: DriveKind) => call<string>("drive_icon", { kind }),
   listDrives: () => call<DriveAccount[]>("list_drives"),
   addDrive: (kind: DriveKind, name: string, credentials: Record<string, string>) =>
     call<DriveAccount>("add_drive", { kind, name, credentials }),
+  /** 从本机 Chrome / Edge 的登录 Cookie 里找网盘账号 */
+  browserImportScan: () => call<BrowserImportScan>("browser_import_scan"),
+  /** 关闭占着 Cookie 数据库的浏览器（先温和关窗，超时再强杀），关完重新扫描 */
+  browserImportCloseBrowser: (browser: string) => call<boolean>("browser_import_close_browser", { browser }),
   alipanQrStart: () => call<QrSession>("alipan_qr_start"),
   alipanQrPoll: (t: number, ck: string, name: string) => call<QrPoll>("alipan_qr_poll", { t, ck, name }),
   /** 115/百度/夸克的扫码登录 */
   qrStart: (kind: DriveKind) => call<WebQrSession>("qr_start", { kind }),
+  /** OAuth 浏览器授权登录：先打开浏览器授权页，再轮询 oauth_poll 等回调 */
+  oauthStart: (kind: DriveKind) => call<unknown>("oauth_start", { kind }),
+  oauthPoll: (kind: DriveKind, name: string) => call<QrPoll>("oauth_poll", { kind, name }),
   qrPoll: (kind: DriveKind, state: unknown, name: string) => call<QrPoll>("qr_poll", { kind, state, name }),
   /** 手机验证码登录；发码返回的会话在确认时原样传回 */
-  smsSend: (kind: DriveKind, mobile: string) => call<unknown>("sms_send", { kind, mobile }),
+  smsSend: (kind: DriveKind, mobile: string, captcha?: string) =>
+    call<unknown>("sms_send", { kind, mobile, captcha: captcha ?? null }),
   smsVerify: (kind: DriveKind, state: unknown, code: string, name: string) =>
     call<QrPoll>("sms_verify", { kind, state, code, name }),
   removeDrive: (driveId: string) => call<void>("remove_drive", { driveId }),
@@ -189,6 +230,10 @@ export const api = {
   restoreFiles: (driveId: string, fids: string[]) => call<void>("restore_files", { driveId, fids }),
   deleteForever: (driveId: string, fids: string[]) => call<void>("delete_forever", { driveId, fids }),
   emptyTrash: (driveId: string) => call<void>("empty_trash", { driveId }),
+  /** 百度风控短信验证：读取绑定手机（passport getapi）→ 发送验证码 → 校验 */
+  baiduVerifySmsInfo: (driveId: string) => call<string>("baidu_verify_sms_info", { driveId }),
+  baiduVerifySmsSend: (driveId: string) => call<void>("baidu_verify_sms_send", { driveId }),
+  baiduVerifySmsCheck: (driveId: string, code: string) => call<void>("baidu_verify_sms_check", { driveId, code }),
   listTransfers: () => call<TransferTask[]>("list_transfers"),
   /** dir 为空时保存到系统下载目录；文件夹由后端递归展开；share 是分享会话（下载别人分享的文件） */
   startDownload: (driveId: string, files: DriveFile[], dir: string, share?: string) =>

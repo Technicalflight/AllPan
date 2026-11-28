@@ -141,6 +141,8 @@ impl DriveManager {
             *accounts = next;
         }
         self.drives.lock().expect("drives lock").remove(id);
+        // 百度安全验证未完成的挑战和验证会话一并清掉
+        crate::baidu_verify::drop_account(id);
         // 账号已经从列表删掉了，这里再报错前端就不会移除它，侧边栏会留一个点不开的网盘。
         // 残留的凭据只占一点空间，记日志即可
         if let Err(e) = secrets::delete(id) {

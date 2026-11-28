@@ -292,7 +292,7 @@ async fn post_action(hub: &Hub, path: &str, uri: &Uri, body: Body) -> HubResult<
     Ok(Json(json!({ "code": 200, "data": data })).into_response())
 }
 
-fn human_size(bytes: u64) -> String {
+pub(super) fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;

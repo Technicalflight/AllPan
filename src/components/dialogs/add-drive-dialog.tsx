@@ -1,6 +1,9 @@
 import { useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { toast } from "sonner";
+import { Cookie } from "lucide-react";
 import { DriveIcon } from "@/components/common/file-icon";
+import { BrowserImportDialog } from "@/components/dialogs/browser-import-dialog";
+import { OAuthLogin } from "@/components/dialogs/oauth-login";
 import { QrLogin } from "@/components/dialogs/qr-login";
 import { SmsLogin } from "@/components/dialogs/sms-login";
 import { Button } from "@/components/ui/button";
@@ -16,10 +19,13 @@ import { useAppStore } from "@/store/app-store";
 import type { DriveAccount, DriveKind } from "@/types/drive";
 
 /** 支持扫码登录的网盘，默认展示扫码 */
-const QR_KINDS: ReadonlySet<DriveKind> = new Set(["alipan", "pan115", "baidu", "quark"]);
+const QR_KINDS: ReadonlySet<DriveKind> = new Set(["alipan", "pan115", "baidu", "quark", "uc", "pan123", "tianyi", "xunlei"]);
 
 /** 支持短信验证码登录的网盘 */
-const SMS_KINDS: ReadonlySet<DriveKind> = new Set(["xunlei", "guangya"]);
+const SMS_KINDS: ReadonlySet<DriveKind> = new Set(["xunlei", "guangya", "pan123", "tianyi"]);
+
+/** 走浏览器 OAuth 授权登录的网盘 */
+const OAUTH_KINDS: ReadonlySet<DriveKind> = new Set(["onedrive", "gdrive"]);
 
 /** 本地磁盘后端不支持添加，不放进选择列表 */
 const PICKABLE_KINDS = DRIVE_KIND_LIST.filter((m) => m.kind !== "local");
@@ -27,6 +33,7 @@ const PICKABLE_KINDS = DRIVE_KIND_LIST.filter((m) => m.kind !== "local");
 /** 列表里的登录方式提示，帮用户提前知道要准备什么 */
 function loginHint(meta: DriveKindMeta): string {
   const ways: string[] = [];
+  if (OAUTH_KINDS.has(meta.kind)) ways.push("授权登录");
   if (QR_KINDS.has(meta.kind)) ways.push("扫码");
   if (SMS_KINDS.has(meta.kind)) ways.push("短信");
   if (meta.kind === "webdav") ways.push("自定义服务器");
@@ -35,7 +42,7 @@ function loginHint(meta: DriveKindMeta): string {
   return ways.join(" · ");
 }
 
-type LoginMode = "qr" | "sms" | "manual";
+type LoginMode = "oauth" | "qr" | "sms" | "manual";
 
 interface AddDriveDialogProps {
   open: boolean;
@@ -120,7 +127,7 @@ function AddDriveForm({ onDone }: { onDone: (drive: DriveAccount) => void }) {
   const { state, addDrive } = useAppStore();
   const id = useId();
   const [kind, setKind] = useState<DriveKind>("alipan");
-  const [mode, setMode] = useState<LoginMode>("qr");
+  const [mode, setMode] = useState<LoginMode>("qr"); // changeKind 会按网盘改默认页
   const [name, setName] = useState("");
   const [values, setValues] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -129,12 +136,14 @@ function AddDriveForm({ onDone }: { onDone: (drive: DriveAccount) => void }) {
   const [submitting, setSubmitting] = useState(false);
   // 密码登录被要求短信验证后，带到验证码登录的手机号和提示
   const [smsPrefill, setSmsPrefill] = useState<{ mobile: string; notice: string } | null>(null);
+  // 从浏览器一键导入的对话框
+  const [importOpen, setImportOpen] = useState(false);
   const meta = DRIVE_KINDS[kind];
   const qr = mode === "qr" && QR_KINDS.has(kind);
 
   function changeKind(next: DriveKind) {
     setKind(next);
-    setMode(QR_KINDS.has(next) ? "qr" : SMS_KINDS.has(next) ? "sms" : "manual");
+    setMode(OAUTH_KINDS.has(next) ? "oauth" : QR_KINDS.has(next) ? "qr" : SMS_KINDS.has(next) ? "sms" : "manual");
     setValues({});
     setErrors({});
     setSubmitError(null);
@@ -157,7 +166,8 @@ function AddDriveForm({ onDone }: { onDone: (drive: DriveAccount) => void }) {
     if (submitting || mode !== "manual") return;
     const nextErrors: Record<string, string> = {};
     for (const field of meta.fields) {
-      if (!values[field.key]?.trim()) nextErrors[field.key] = `请填写${field.label}`;
+      // optional 字段留空合法（如 OneDrive 区域、139 的 Cookie 备选），空值也不进凭据
+      if (!field.optional && !values[field.key]?.trim()) nextErrors[field.key] = `请填写${field.label}`;
     }
     if (nameError) nextErrors.name = nameError;
     setErrors(nextErrors);
@@ -165,7 +175,11 @@ function AddDriveForm({ onDone }: { onDone: (drive: DriveAccount) => void }) {
     if (Object.keys(nextErrors).length > 0) return;
 
     // 凭据交给后端，登录成功后存进系统凭据管理器
-    const credentials = Object.fromEntries(meta.fields.map((f) => [f.key, values[f.key].trim()]));
+    const credentials = Object.fromEntries(
+      meta.fields
+        .map((f) => [f.key, (values[f.key] ?? "").trim()])
+        .filter(([, v]) => v !== ""),
+    );
     setSubmitting(true);
     try {
       const drive = await addDrive({ kind, name: trimmedName || defaultName(), credentials });
@@ -196,6 +210,13 @@ function AddDriveForm({ onDone }: { onDone: (drive: DriveAccount) => void }) {
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
           <KindList labelledBy={`${id}-kind`} value={kind} disabled={submitting} onChange={changeKind} />
         </div>
+        <div className="border-t p-2">
+          <Button type="button" variant="outline" className="w-full justify-center" onClick={() => setImportOpen(true)}>
+            <Cookie />
+            从浏览器导入
+          </Button>
+          <BrowserImportDialog open={importOpen} onOpenChange={setImportOpen} />
+        </div>
       </aside>
 
       {/* 右：登录表单 */}
@@ -222,9 +243,10 @@ function AddDriveForm({ onDone }: { onDone: (drive: DriveAccount) => void }) {
             {(errors.name ?? nameError) && <p className="text-xs text-destructive">{errors.name ?? nameError}</p>}
           </div>
 
-          {(QR_KINDS.has(kind) || SMS_KINDS.has(kind)) && (
+          {(OAUTH_KINDS.has(kind) || QR_KINDS.has(kind) || SMS_KINDS.has(kind)) && (
             <Tabs value={mode} onValueChange={(v) => setMode(v as LoginMode)}>
               <TabsList className="w-full">
+                {OAUTH_KINDS.has(kind) && <TabsTrigger value="oauth">授权登录</TabsTrigger>}
                 {QR_KINDS.has(kind) && <TabsTrigger value="qr">扫码登录</TabsTrigger>}
                 {SMS_KINDS.has(kind) && <TabsTrigger value="sms">短信登录</TabsTrigger>}
                 <TabsTrigger value="manual">手动填写</TabsTrigger>
@@ -232,7 +254,14 @@ function AddDriveForm({ onDone }: { onDone: (drive: DriveAccount) => void }) {
             </Tabs>
           )}
 
-          {qr ? (
+          {mode === "oauth" && OAUTH_KINDS.has(kind) ? (
+            // 名称重复时先不发起授权，避免浏览器走完回来才发现要改名
+            nameError ? (
+              <p className="py-8 text-center text-sm text-muted-foreground">请先修改显示名称</p>
+            ) : (
+              <OAuthLogin kind={kind} name={trimmedName || defaultName()} onDone={onDone} />
+            )
+          ) : qr ? (
             // 名称重复时先不生成二维码，避免扫完码才因重名添加失败
             nameError ? (
               <p className="py-8 text-center text-sm text-muted-foreground">请先修改显示名称</p>
@@ -257,6 +286,28 @@ function AddDriveForm({ onDone }: { onDone: (drive: DriveAccount) => void }) {
             meta.fields.map((field) => (
               <div key={`${kind}-${field.key}`} className="grid gap-2">
                 <Label htmlFor={`${id}-${field.key}`}>{field.label}</Label>
+                {/* WebDAV 的服务器地址提供常用服务预设，一键填入；账号密码仍需手动填写 */}
+                {kind === "webdav" && field.key === "url" && (
+                  <div className="flex flex-wrap gap-1.5" role="group" aria-label="常用 WebDAV 服务预设">
+                    {[
+                      { label: "坚果云", url: "https://dav.jianguoyun.com/dav/" },
+                      { label: "InfiniCLOUD", url: "https://webdav.infini.cloud/" },
+                    ].map((preset) => (
+                      <Button
+                        key={preset.label}
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => {
+                          setValues((v) => ({ ...v, url: preset.url }));
+                          setErrors(({ url: _, ...rest }) => rest);
+                        }}
+                      >
+                        {preset.label}
+                      </Button>
+                    ))}
+                  </div>
+                )}
                 <SecretInput
                   id={`${id}-${field.key}`}
                   secret={field.secret}
@@ -288,7 +339,7 @@ function AddDriveForm({ onDone }: { onDone: (drive: DriveAccount) => void }) {
 
         <footer className="flex justify-end gap-2 border-t bg-muted/20 px-6 py-3">
           <DialogClose render={<Button type="button" variant="outline" />}>取消</DialogClose>
-          {!qr && mode !== "sms" && (
+          {!qr && mode !== "sms" && mode !== "oauth" && (
             <Button type="submit" disabled={submitting}>
               {submitting ? "正在登录…" : "添加"}
             </Button>

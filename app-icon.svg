@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- 与标题栏左上角的图标一致：主色到 indigo-500 的左上→右下渐变圆角方块 + lucide Cloud -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#206ce7" />
+      <stop offset="1" stop-color="#615fff" />
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="410" fill="url(#bg)" />
+  <g transform="translate(205 205) scale(25.6)" fill="none" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+  </g>
+</svg>

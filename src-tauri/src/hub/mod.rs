@@ -6,6 +6,7 @@
 mod api;
 pub mod commands;
 mod dav;
+mod mcp;
 mod ops;
 
 use std::collections::{HashMap, HashSet};
@@ -545,6 +546,8 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/dav", any(dav::handle))
         .route("/dav/", any(dav::handle))
         .route("/dav/{*path}", any(dav::handle))
+        // AI 客户端用的 MCP；工具按密钥权限过滤，所以只读密钥也能连
+        .route("/mcp", any(mcp::handle))
         .layer(middleware::from_fn_with_state(Arc::clone(&hub), auth))
         // 上传是流式写盘的，不限请求体大小
         .layer(DefaultBodyLimit::disable())
@@ -597,7 +600,11 @@ fn needs_admin(method: &Method, path: &str) -> bool {
     if path == "/dav" || path.starts_with("/dav/") {
         return !matches!(method.as_str(), "OPTIONS" | "PROPFIND" | "GET" | "HEAD");
     }
-    !matches!(path, "/api/me" | "/api/drives" | "/api/fs/list" | "/api/fs/get" | "/api/fs/download" | "/api/fs/link")
+    // /mcp 在工具层自己按权限拦
+    !matches!(
+        path,
+        "/api/me" | "/api/drives" | "/api/fs/list" | "/api/fs/get" | "/api/fs/download" | "/api/fs/link" | "/mcp"
+    )
 }
 
 /// 浏览器带着缓存的登录信息跨站发请求时会带 Origin：和本服务不同源就拒绝修改，防止别的网站借用登录

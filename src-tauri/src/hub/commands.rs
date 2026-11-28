@@ -47,3 +47,9 @@ pub fn hub_stop(hub: HubState<'_>) -> HubStatus {
 pub fn hub_status(hub: HubState<'_>) -> HubStatus {
     hub.status()
 }
+
+/// AI 接入页面展示的 MCP 工具、提示词和资源
+#[tauri::command]
+pub fn hub_mcp_catalog() -> serde_json::Value {
+    super::mcp::catalog()
+}

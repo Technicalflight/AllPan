@@ -104,6 +104,17 @@ impl Preview {
             if let Some((start, end)) = range {
                 request = request.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
             }
+            // 诊断留档：真实发送的头（重试分支也要用）
+            let sent_headers = request
+                .try_clone()
+                .and_then(|r| r.build().ok())
+                .map(|r| {
+                    r.headers()
+                        .iter()
+                        .map(|(n, v)| format!("{n}: {}", String::from_utf8_lossy(v.as_bytes())))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let response = request.send().await?;
             let status = response.status();
             // 要求了 Range 却返回 200 说明服务器忽略了 Range，整个读进来可能非常大
@@ -128,6 +139,18 @@ impl Preview {
             if cached && matches!(status.as_u16(), 403 | 410) {
                 fresh = true;
                 continue;
+            }
+            // 记下 CDN 的拒绝原因：OSS 风格的 403 响应体带 StringToSign / CanonicalRequest，
+            // 能直接看出服务端签了哪些头，和我们实际发送的差在哪
+            if status.as_u16() == 403 {
+                let body = response.text().await.unwrap_or_default();
+                let host = link.url.split('/').nth(2).unwrap_or("").to_owned();
+                let query = link.url.split('?').nth(1).unwrap_or("").to_owned();
+                eprintln!(
+                    "[allpan] 预览读取 403：主机 {host}\n  发送的头：{sent_headers:?}\n  链接签名参数：{}\n  响应体：{}",
+                    query.chars().take(600).collect::<String>(),
+                    body.chars().take(4000).collect::<String>()
+                );
             }
             return Err(AppError::Api(format!("读取文件失败（HTTP {status}）")));
         }

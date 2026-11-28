@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowDownUp, Ellipsis, Link2, Network, Plus, Settings, Trash, Trash2 } from "lucide-react";
+import { ArrowDownUp, Bot, Ellipsis, Link2, Network, Plus, Settings, Trash, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { DriveBackdrop, DriveIcon } from "@/components/common/file-icon";
 import { ConfirmDialog } from "@/components/dialogs/confirm-dialog";
@@ -30,6 +30,13 @@ import { formatSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/store/app-store";
 import type { AppView, DriveAccount } from "@/types/drive";
+
+/** 侧边栏底部的图标按钮，只显示图标，名字放在提示里；push 表示从这一项开始靠右 */
+const FOOTER_ITEMS = [
+  { type: "settings", label: "设置", icon: Settings, push: false },
+  { type: "mcp", label: "AI 接入（MCP）", icon: Bot, push: true },
+  { type: "hub", label: "集中盘", icon: Network, push: false },
+] as const;
 
 interface AppSidebarProps {
   view: AppView;
@@ -159,27 +166,23 @@ export function AppSidebar({ view, onViewChange, onAddDrive }: AppSidebarProps) 
 
       <SidebarFooter>
         {activeDrive && activeDrive.total > 0 && <QuotaCard drive={activeDrive} />}
-        <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton
-              tooltip="集中盘"
-              isActive={view.type === "hub"}
-              onClick={() => onViewChange({ type: "hub" })}
-            >
-              <Network />
-              <span>集中盘</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-          <SidebarMenuItem>
-            <SidebarMenuButton
-              tooltip="设置"
-              isActive={view.type === "settings"}
-              onClick={() => onViewChange({ type: "settings" })}
-            >
-              <Settings />
-              <span>设置</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
+        {/* 底部一行小图标；折叠后侧边栏只有一个图标宽，改成竖排 */}
+        <SidebarMenu className="flex-row gap-1 group-data-[collapsible=icon]:flex-col">
+          {FOOTER_ITEMS.map(({ type, label, icon: Icon, push }) => (
+            <SidebarMenuItem key={type} className={cn(push && "ml-auto group-data-[collapsible=icon]:ml-0")}>
+              {/* 展开时侧边栏自带的 tooltip 不显示，用 title 兜底 */}
+              <SidebarMenuButton
+                tooltip={label}
+                title={label}
+                aria-label={label}
+                isActive={view.type === type}
+                onClick={() => onViewChange({ type })}
+                className="size-8 justify-center p-0"
+              >
+                <Icon />
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          ))}
         </SidebarMenu>
       </SidebarFooter>
       <SidebarRail />

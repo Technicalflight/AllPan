@@ -5,7 +5,7 @@
 //! 删除、移动、复制、回收站操作走异步任务接口，提交后轮询任务状态直到完成。
 //! 上传流程：precreate（可能直接秒传）→ superfile2 逐块上传 → create 合并。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::SeekFrom;
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -62,15 +62,17 @@ const HASH_BUF: usize = 1 << 20;
 const HASH_REPORT: u64 = 16 * MB;
 
 pub struct Baidu {
+    /// 账号 id：安全验证挑战按账号登记，短信验证对话框按它取回
+    id: String,
     http: Client,
     cookie: String,
     bdstoken: String,
 }
 
 impl Baidu {
-    pub async fn login(http: Client, credentials: &Credentials) -> Result<Self> {
+    pub async fn login(http: Client, account_id: String, credentials: &Credentials) -> Result<Self> {
         let cookie = build_cookie(credentials)?;
-        let mut drive = Self { http, cookie, bdstoken: String::new() };
+        let mut drive = Self { id: account_id, http, cookie, bdstoken: String::new() };
         let vars: TemplateVars =
             check(drive.get_raw("/api/gettemplatevariable", &[("fields", r#"["bdstoken","uk"]"#)]).await?)?;
         drive.bdstoken = vars
@@ -83,10 +85,26 @@ impl Baidu {
 
     fn request(&self, builder: RequestBuilder) -> RequestBuilder {
         builder
-            .header(header::COOKIE, &self.cookie)
+            .header(header::COOKIE, self.cookie_with_verify())
             .header(header::USER_AGENT, UA)
             .header(header::REFERER, PAN_REFERER)
             .query(&COMMON_QUERY)
+    }
+
+    /// 安全验证通过后 passport 下发的会话 Cookie 是敏感操作的放行凭证，要并回请求。
+    /// 规则：新名字直接加入；已有名字里只覆盖 BDCLND（验证凭证一族），
+    /// BDUSS/STOKEN 等保持原值，避免 passport 侧的会话换血弄坏网盘登录态
+    fn cookie_with_verify(&self) -> String {
+        match crate::baidu_verify::verified_cookies(&self.id) {
+            None => self.cookie.clone(),
+            Some(extra) => {
+                let (merged, changed) = merge_cookie_line(&self.cookie, &extra);
+                if !changed.is_empty() {
+                    eprintln!("[allpan] 百度请求并入验证会话 Cookie：{}", changed.join(","));
+                }
+                merged
+            }
+        }
     }
 
     /// 返回原始 JSON，由调用方检查 errno
@@ -217,12 +235,36 @@ impl Baidu {
         if fids.is_empty() {
             return Ok(());
         }
+        // 短信验证通过后要先向业务后端登记（sapi_auth 握手，网页端在重试前必调），
+        // 不登记的话重试还是会被 132 拦下
+        if crate::baidu_verify::handshake_pending(&self.id) {
+            let value = self
+                .get_raw("/api/report/user", &[("action", "sapi_auth")])
+                .await?;
+            let errno = errno_of(&value);
+            crate::baidu_verify::mark_handshake_done(&self.id);
+            if errno == 0 {
+                eprintln!("[allpan] 百度安全验证握手完成（sapi_auth）");
+            } else {
+                eprintln!("[allpan] 百度安全验证握手返回 errno {errno}：{value}");
+            }
+        }
         let ids = fids
             .iter()
             .map(|fid| fid.parse::<u64>().map_err(|_| AppError::Invalid(format!("无效的文件标识：{fid}"))))
             .collect::<Result<Vec<_>>>()?;
         let list = json!(ids).to_string();
-        let value = self.post_raw(&format!("/api/recycle/{op}"), &[("async", "1")], &[("fidlist", &list)]).await?;
+        // 网页端抓包里还原和彻底删除都用 fidlist（之前 132 风控先于参数校验拒绝，
+        // 把 delete 的参数错误挡住了，误以为两者参数名不对称）
+        let value = self
+            .post_raw(&format!("/api/recycle/{op}"), &[("async", "1")], &[("fidlist", &list)])
+            .await?;
+        if errno_of(&value) != 0 {
+            eprintln!(
+                "[allpan] 百度回收站 {op} 被拒：{}",
+                serde_json::to_string(&value).unwrap_or_default().chars().take(300).collect::<String>()
+            );
+        }
         self.run_task(value).await
     }
 
@@ -230,6 +272,7 @@ impl Baidu {
     async fn run_task(&self, value: Value) -> Result<()> {
         let errno = errno_of(&value);
         if errno != 0 {
+            self.capture_challenge(&value).await;
             return Err(errno_error(errno, &value));
         }
         match task_id(&value) {
@@ -245,6 +288,7 @@ impl Baidu {
             let value = self.get_raw("/share/taskquery", &[("taskid", taskid)]).await?;
             let errno = errno_of(&value);
             if errno != 0 {
+                self.capture_challenge(&value).await;
                 return Err(errno_error(errno, &value));
             }
             match value.get("status").and_then(Value::as_str) {
@@ -261,6 +305,37 @@ impl Baidu {
                 _ => {}
             }
         }
+    }
+
+    /// errno 132（安全验证）时拿一次性 forceverify 令牌登记给 baidu_verify。
+    /// 132 响应本身不带 authtoken（只有 authwidget 的 saferand/safesign）——网页端是
+    /// 触发验证时调 /api/gettemplatevariable?fields=["token"] 取的（页面内嵌 yunData.token 同源），
+    /// 我们用同一接口 + 已有会话 Cookie 即可拿到，走应用内短信验证
+    async fn capture_challenge(&self, value: &Value) {
+        if errno_of(value) != 132 {
+            return;
+        }
+        let token = match self.forceverify_token().await {
+            Ok(token) => token,
+            Err(e) => {
+                eprintln!("[allpan] 百度安全验证：获取 forceverify 令牌失败：{e}，只能走浏览器验证");
+                return;
+            }
+        };
+        crate::baidu_verify::save_challenge(&self.id, &token, cookie_pairs(&self.cookie));
+        eprintln!("[allpan] 百度安全验证：已登记挑战令牌，等待短信验证");
+    }
+
+    /// forceverify 的一次性令牌；token 字段和 bdstoken 同属 gettemplatevariable
+    async fn forceverify_token(&self) -> Result<String> {
+        let value = self
+            .get_raw("/api/gettemplatevariable", &[("fields", r#"["token"]"#)])
+            .await?;
+        let vars: TemplateVars = check(value)?;
+        vars.result
+            .token
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| AppError::Api("没有拿到安全验证令牌（result.token 为空）".into()))
     }
 }
 
@@ -745,8 +820,11 @@ impl Drive for Baidu {
     }
 
     async fn empty_trash(&self) -> Result<()> {
-        let value = self.post_raw("/api/recycle/clear", &[("async", "1")], &[]).await?;
-        self.run_task(value).await
+        // /api/recycle/clear 的参数对不上（errno 132），改走和恢复同族的逐项删除：
+        // 先列出回收站里的全部 fs_id，再一次性提交删除
+        let all = self.list_trash().await?;
+        let ids: Vec<String> = all.into_iter().map(|f| f.fid).collect();
+        self.recycle("delete", &ids).await
     }
 
     async fn open_share(&self, share_id: &str, password: Option<&str>) -> Result<OpenedShare> {
@@ -888,6 +966,16 @@ fn errno_error(errno: i64, value: &Value) -> AppError {
     if errno == -6 {
         return AppError::Auth("百度网盘不认这份 Cookie，请在已登录的 pan.baidu.com 页面重新复制完整 Cookie".into());
     }
+    // errno 132 = 敏感操作触发了安全验证（风控）。响应带 authtoken 时驱动已把它登记给
+    // baidu_verify，前端收到这个错误会弹出短信验证对话框（passport getapi → send → check），
+    // 通过后重试原操作即可放行；没有绑定手机等场景回退到注入会话的浏览器窗口
+    if errno == 132 {
+        return AppError::Api(
+            "百度触发了安全验证：请在弹出的对话框中完成短信验证码校验，通过后会自动重试；\
+             若没有绑定手机或验证失败，可在浏览器里打开 pan.baidu.com 的回收站完成一次删除操作"
+                .into(),
+        );
+    }
     AppError::Api(errno_message(errno, value))
 }
 
@@ -915,6 +1003,8 @@ fn errno_message(errno: i64, value: &Value) -> String {
         12 => "部分文件操作失败",
         111 => "有其他操作正在进行，请稍后重试",
         115 => "该文件禁止分享",
+        132 => "触发安全验证：请完成弹出的短信验证后重试",
+        31034 => "操作触发风控，请稍后在网页版操作或重新登录",
         31363 => "分块不存在，请重新上传",
         _ => "",
     };
@@ -953,6 +1043,41 @@ fn task_id(value: &Value) -> Option<String> {
     }
 }
 
+/// 把 Cookie 头拆成键值对（安全验证流程要按账号带去 passport）
+fn cookie_pairs(cookie: &str) -> BTreeMap<String, String> {
+    cookie
+        .split(';')
+        .filter_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            Some((name.trim().to_owned(), value.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// 把验证流程的会话 Cookie 并回 Cookie 头：新名字追加；已有名字只覆盖 BDCLND；
+/// 返回合并结果与发生变化的名单（日志用）
+fn merge_cookie_line(base: &str, extra: &BTreeMap<String, String>) -> (String, Vec<String>) {
+    let mut pairs: Vec<(String, String)> = cookie_pairs(base).into_iter().collect();
+    let mut changed = Vec::new();
+    for (name, value) in extra {
+        let existing = pairs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name));
+        match existing {
+            Some(slot) => {
+                if slot.0.eq_ignore_ascii_case("BDCLND") && slot.1 != *value {
+                    changed.push(format!("{name}（覆盖）"));
+                    slot.1 = value.clone();
+                }
+            }
+            None => {
+                changed.push(name.clone());
+                pairs.push((name.clone(), value.clone()));
+            }
+        }
+    }
+    let line = pairs.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
+    (line, changed)
+}
+
 /// 优先用完整 Cookie：网页端接口除了 BDUSS、STOKEN 还会校验 BAIDUID 等字段。
 /// 只填了 BDUSS / STOKEN 的旧凭据仍然按两者拼接。
 fn build_cookie(credentials: &Credentials) -> Result<String> {
@@ -971,7 +1096,11 @@ fn build_cookie(credentials: &Credentials) -> Result<String> {
         return Err(AppError::Invalid("Cookie 只能是一行，请只复制 Cookie 的值".into()));
     }
     if !cookie.split(';').any(|pair| pair.trim().starts_with("BDUSS=")) {
-        return Err(AppError::Invalid("Cookie 里没有 BDUSS，请确认复制的是 pan.baidu.com 请求的 Cookie".into()));
+        return Err(AppError::Invalid(
+            "Cookie 里没有 BDUSS：请删除该网盘后重新「从浏览器导入」（导入会强制校验 BDUSS）。\
+             若这是安全验证换血导致的，重新导入即可恢复"
+                .into(),
+        ));
     }
     Ok(cookie.to_owned())
 }
@@ -1184,6 +1313,8 @@ struct TemplateVars {
 #[derive(Default, Deserialize)]
 struct TemplateResult {
     bdstoken: Option<String>,
+    /// 安全验证（authwidget）的一次性令牌，fields=["token"] 时返回
+    token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1289,6 +1420,22 @@ struct ShareSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 验证会话 Cookie 并轨：已有名字不覆盖（保住网盘会话），BDCLND 覆盖，新名字追加
+    #[test]
+    fn merge_keeps_session_and_appends_new() {
+        let extra = BTreeMap::from([
+            ("STOKEN".to_owned(), "passport-side".to_owned()),
+            ("FPVERIFY".to_owned(), "abc".to_owned()),
+            ("BDCLND".to_owned(), "new".to_owned()),
+        ]);
+        let (line, changed) = merge_cookie_line("BDUSS=x; STOKEN=pan-side; BDCLND=old", &extra);
+        assert!(line.contains("BDUSS=x"));
+        assert!(line.contains("STOKEN=pan-side"), "已有名字不覆盖");
+        assert!(line.contains("BDCLND=new"), "BDCLND 覆盖");
+        assert!(line.contains("FPVERIFY=abc"), "新名字追加");
+        assert_eq!(changed.len(), 2);
+    }
 
     #[test]
     fn paths() {

@@ -24,6 +24,9 @@ const SCANNING_HINTS: Record<DriveKind, string> = {
   xunlei: "",
   c139: "",
   guangya: "",
+  tianyi: "",
+  onedrive: "",
+  gdrive: "",
   webdav: "",
   local: "",
 };

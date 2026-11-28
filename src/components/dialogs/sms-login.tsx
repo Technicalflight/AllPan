@@ -8,6 +8,36 @@ import { DRIVE_KINDS } from "@/lib/drive-kinds";
 import { useAppStore } from "@/store/app-store";
 import type { DriveAccount, DriveKind } from "@/types/drive";
 
+declare global {
+  interface Window {
+    AliyunCaptchaConfig?: { region: string; prefix: string };
+    initAliyunCaptcha?: (options: Record<string, unknown>) => void;
+  }
+}
+
+/**
+ * 123 云盘的发码被阿里云验证码 2.0 拦着（网页端 get_vcode 的 traceless 参数）。
+ * SDK 只能跑在浏览器里，所以在弹窗里加载官方脚本渲染验证码弹层，
+ * 把通过后的凭据回传给后端发码；region/prefix 必须在加载脚本前设置（与官方登录页一致）。
+ */
+let captchaSdkPromise: Promise<void> | null = null;
+function loadCaptchaSdk(): Promise<void> {
+  if (!captchaSdkPromise) {
+    window.AliyunCaptchaConfig = { region: "cn", prefix: "1gkapk" };
+    captchaSdkPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js";
+      script.onload = () => resolve();
+      script.onerror = () => {
+        captchaSdkPromise = null;
+        reject(new Error("验证码组件加载失败，请检查网络"));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return captchaSdkPromise;
+}
+
 interface SmsLoginProps {
   kind: DriveKind;
   /** 添加后的网盘显示名称，确认登录时读取最新值 */
@@ -46,10 +76,15 @@ export function SmsLogin({ kind, name, initialMobile = "", notice, onDone }: Sms
   const [countdown, setCountdown] = useState(0);
   const latest = useRef({ name, onDone, insertDrive });
   const codeRef = useRef<HTMLInputElement>(null);
+  // 123 云盘：阿里云验证码弹层绑定在隐藏按钮上，点「发送验证码」时程序化触发
+  const captchaTriggerRef = useRef<HTMLButtonElement>(null);
+  const captchaInstanceRef = useRef<{ destroy?: () => void } | null>(null);
+  const mobileRef = useRef(mobile);
   const sent = state !== null;
 
   useEffect(() => {
     latest.current = { name, onDone, insertDrive };
+    mobileRef.current = mobile;
   });
 
   useEffect(() => {
@@ -57,6 +92,53 @@ export function SmsLogin({ kind, name, initialMobile = "", notice, onDone }: Sms
     const timer = window.setTimeout(() => setCountdown((c) => c - 1), 1000);
     return () => window.clearTimeout(timer);
   }, [countdown]);
+
+  // 123 云盘：初始化阿里云验证码（popup 模式，SceneId 与官方登录页一致）
+  useEffect(() => {
+    if (kind !== "pan123") return;
+    let disposed = false;
+    void loadCaptchaSdk()
+      .then(() => {
+        if (disposed || !window.initAliyunCaptcha || !captchaTriggerRef.current) return;
+        window.initAliyunCaptcha({
+          SceneId: "nqiwjmw1",
+          mode: "popup",
+          element: "#pan123-captcha-trigger",
+          button: "#pan123-captcha-trigger",
+          // 用户过完滑块后 SDK 回传凭据；这里发码并按 SDK 约定返回业务结果
+          captchaVerifyCallback: async (captchaVerifyParam: string) => {
+            try {
+              const next = await api.smsSend(kind, mobileRef.current.trim(), captchaVerifyParam);
+              setState(next);
+              setCode("");
+              setCountdown(60);
+              toast.success("验证码已发送，请查看短信");
+              window.setTimeout(() => codeRef.current?.focus(), 0);
+              return { captchaResult: true, bizResult: true };
+            } catch (err) {
+              setError(errorMessage(err));
+              return { captchaResult: true, bizResult: false };
+            }
+          },
+          getInstance: (instance: { destroy?: () => void } | null) => {
+            captchaInstanceRef.current = instance;
+          },
+          language: "cn",
+        });
+      })
+      .catch((err: unknown) => {
+        setError(err instanceof Error ? err.message : "验证码初始化失败");
+      });
+    return () => {
+      disposed = true;
+      try {
+        captchaInstanceRef.current?.destroy?.();
+      } catch {
+        // 实例可能已随页面销毁
+      }
+      captchaInstanceRef.current = null;
+    };
+  }, [kind]);
 
   async function send() {
     if (sending || verifying || countdown > 0) return;
@@ -67,6 +149,11 @@ export function SmsLogin({ kind, name, initialMobile = "", notice, onDone }: Sms
     setSending(true);
     setError(null);
     try {
+      // 123 云盘的发码要先过阿里云验证码：触发弹层，真正发码在 captchaVerifyCallback 里
+      if (kind === "pan123") {
+        captchaTriggerRef.current?.click();
+        return;
+      }
       const next = await api.smsSend(kind, mobile.trim());
       setState(next);
       setCode("");
@@ -104,6 +191,17 @@ export function SmsLogin({ kind, name, initialMobile = "", notice, onDone }: Sms
 
   return (
     <div className="grid gap-4">
+      {/* 123 云盘：验证码弹层的触发按钮，视觉上隐藏，由「发送验证码」程序化点击 */}
+      {kind === "pan123" && (
+        <button
+          ref={captchaTriggerRef}
+          id="pan123-captcha-trigger"
+          type="button"
+          tabIndex={-1}
+          aria-hidden="true"
+          className="sr-only"
+        />
+      )}
       {notice && <p className="rounded-md bg-primary/8 px-3 py-2 text-xs text-primary">{notice}</p>}
 
       <div className="grid gap-2">

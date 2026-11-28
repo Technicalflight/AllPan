@@ -133,13 +133,17 @@ pub struct LanzouPc {
 
 impl LanzouPc {
     pub async fn login(credentials: &Credentials) -> Result<Self> {
+        // 浏览器导入的 Cookie 会话：不用账号密码，直接种 ylogin / phpdisk_info
+        let imported_cookie = credentials.get("cookie").map(|s| s.trim()).filter(|s| !s.is_empty());
         let account = credentials.get("account").map(|s| s.trim()).filter(|s| !s.is_empty());
         let password = credentials.get("password").map(|s| s.as_str()).filter(|s| !s.is_empty());
-        let (Some(account), Some(password)) = (account, password) else {
-            return Err(AppError::Invalid("请填写蓝奏云经典版的账号和密码".into()));
-        };
-        if password.contains(|c: char| c.is_control()) {
-            return Err(AppError::Invalid("密码不能包含控制字符".into()));
+        if imported_cookie.is_none() {
+            let (Some(_), Some(password)) = (account, password) else {
+                return Err(AppError::Invalid("请填写蓝奏云经典版的账号和密码".into()));
+            };
+            if password.contains(|c: char| c.is_control()) {
+                return Err(AppError::Invalid("密码不能包含控制字符".into()));
+            }
         }
         // 不管请求头怎么写，蓝奏云都可能回压缩过的正文；明确只要 gzip / deflate，免得回 br（解不了）
         let mut headers = header::HeaderMap::new();
@@ -151,17 +155,57 @@ impl LanzouPc {
             .build()?;
         let drive = Self {
             http,
-            account: account.to_owned(),
-            password: password.to_owned(),
+            account: account.unwrap_or_default().to_owned(),
+            password: password.unwrap_or_default().to_owned(),
             session: Mutex::default(),
             classic: Classic::new()?,
         };
-        drive.sign_in().await?;
+        match imported_cookie {
+            Some(cookie) => drive.sign_in_with_cookie(cookie).await?,
+            None => drive.sign_in().await?,
+        }
         Ok(drive)
+    }
+
+    /// 浏览器导入的 Cookie 会话：种入 ylogin / phpdisk_info 后打开网盘页抠 uid、vei
+    async fn sign_in_with_cookie(&self, cookie: &str) -> Result<()> {
+        let mut jar = Session::default();
+        for pair in cookie.split(';') {
+            if let Some((name, value)) = pair.trim().split_once('=')
+                && matches!(name.trim(), "ylogin" | "phpdisk_info" | "ylogins" | "uag" | "PHPSESSID")
+            {
+                jar.set(name.trim(), value.trim());
+            }
+        }
+        if !jar.has("ylogin") || !jar.has("phpdisk_info") {
+            return Err(AppError::Invalid(
+                "Cookie 里没有蓝奏云登录凭据（ylogin / phpdisk_info），请在浏览器登录后再导入".into(),
+            ));
+        }
+        // 第一次打开网盘页建立 PHPSESSID，第二次抠出和这个会话绑定的 uid、vei
+        let page = Url::parse(FILES_PAGE).expect("valid url");
+        self.fetch(&mut jar, page.clone(), MYDISK).await?;
+        let html = self.fetch(&mut jar, page, MYDISK).await?;
+        let Some((uid, vei)) = scrape_tokens(&html) else {
+            log_raw("网盘页", &html);
+            return Err(AppError::Auth(
+                "蓝奏云 Cookie 有效但没能打开网盘页面，可能已过期，请重新登录后再次导入".into(),
+            ));
+        };
+        jar.uid = uid;
+        jar.vei = vei;
+        *self.session.lock().expect("session lock") = jar;
+        Ok(())
     }
 
     /// 账号密码登录，成功后换掉整个会话；会话过期时也用它重新登录
     async fn sign_in(&self) -> Result<()> {
+        // Cookie 会话（浏览器导入）没有账号密码，过期了只能重新导入
+        if self.account.is_empty() || self.password.is_empty() {
+            return Err(AppError::Auth(
+                "蓝奏云登录会话已过期：请重新从浏览器导入，或删除后用账号密码登录".into(),
+            ));
+        }
         let mut jar = Session::default();
         let form = [
             ("task", "uselogin"),

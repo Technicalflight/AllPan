@@ -26,15 +26,16 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::{
     DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, UploadCtx,
-    UploadProgress, format_unix, public_url, share_session,
+    UploadProgress, public_url, share_session,
 };
 use crate::error::{AppError, Result};
 use crate::secrets::Credentials;
 
 const API: &str = "https://yun.123pan.cn";
-/// 回收站等网页功能走 www 主机的 goapi1 网关
-const GOAPI: &str = "https://www.123pan.com/a/api/restful/goapi1";
 const SIGN_IN_URL: &str = "https://user.123pan.cn/api/user/sign_in";
+/// 短信登录：发码被阿里云验证码拦着（traceless 凭据）。
+/// 注意 SPA 的相对路径基座是 /api/：user/get_vcode → /api/user/get_vcode
+const VCODE_URL: &str = "https://user.123pan.cn/api/user/get_vcode";
 /// 分享下载信息接口所在的域名
 const DOWNLOAD_BASE: &str = "https://www.123865.com";
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
@@ -66,13 +67,29 @@ pub struct Pan123 {
 }
 
 impl Pan123 {
-    pub async fn login(http: reqwest::Client, credentials: &Credentials) -> Result<Self> {
-        let account = credentials.get("account").map(|s| s.trim()).filter(|s| !s.is_empty());
-        let password = credentials.get("password").map(|s| s.as_str()).filter(|s| !s.is_empty());
-        let token = match (account, password) {
-            (Some(account), Some(password)) => sign_in(&http, account, password).await?,
-            _ => {
-                return Err(AppError::Invalid("请填写 123 云盘的账号和密码".into()));
+    pub async fn login(_http: reqwest::Client, credentials: &Credentials) -> Result<Self> {
+        // yun.123pan.cn 的 Tengine 网关会拒绝这个驱动的上传 POST：HTTP/2 换 h1、
+        // 头和体逐字节对齐 curl 都还是 400 HTML 错误页——剩下的差异是 TLS 栈，
+        // schannel 指纹疑似被网关拦截，改用 rustls；并固定 HTTP/1.1
+        let http = reqwest::ClientBuilder::new()
+            .use_rustls_tls()
+            .http1_only()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let token = if let Some(token) =
+            credentials.get("token").map(|s| s.trim()).filter(|s| !s.is_empty())
+        {
+            // 短信登录保存的 JWT（remember 90 天有效期），失效后重新添加
+            token.to_owned()
+        } else {
+            let account = credentials.get("account").map(|s| s.trim()).filter(|s| !s.is_empty());
+            let password = credentials.get("password").map(|s| s.as_str()).filter(|s| !s.is_empty());
+            match (account, password) {
+                (Some(account), Some(password)) => sign_in(&http, account, password).await?,
+                _ => {
+                    return Err(AppError::Invalid("请填写 123 云盘的账号和密码，或改用短信验证码登录".into()));
+                }
             }
         };
         Ok(Self { http, token: Mutex::new(token), login_uuid: uuid::Uuid::new_v4().to_string(), share_passwords: Mutex::default() })
@@ -83,10 +100,22 @@ impl Pan123 {
     }
 
     fn request(&self, builder: reqwest::RequestBuilder, path: &str) -> reqwest::RequestBuilder {
+        self.request_with(builder, path, PLATFORM, APP_VERSION)
+    }
+
+    /// 全套请求头只在这一处加：此前 post_json_with 和 request 各加一遍，
+    /// 平台/鉴权头全部翻倍，Tengine 对重复头直接回 400（列表 GET 只加一遍所以一直正常）
+    fn request_with(
+        &self,
+        builder: reqwest::RequestBuilder,
+        path: &str,
+        platform: &str,
+        app_version: &str,
+    ) -> reqwest::RequestBuilder {
         let (auth_key, auth_value) = make_sign(path);
         builder
-            .header("platform", PLATFORM)
-            .header("app-version", APP_VERSION)
+            .header("platform", platform)
+            .header("app-version", app_version)
             .header("authorization", format!("Bearer {}", self.token()))
             .header("loginuuid", self.login_uuid.as_str())
             .header("auth-key", auth_key)
@@ -96,18 +125,35 @@ impl Pan123 {
     }
 
     async fn call<T: DeserializeOwned>(&self, builder: reqwest::RequestBuilder, path: &str) -> Result<T> {
-        let response = self.request(builder, path).send().await?;
+        let builder = self.request(builder, path);
+        self.send_json(builder, path, &[]).await
+    }
+
+    /// 发送已装配好的请求并按 Envelope 解析；okExtra 是额外算成功的 code
+    /// （如 7301 = 已删除、后台异步释放空间；官方前端对删除/清空也把它当成功）
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        builder: reqwest::RequestBuilder,
+        _path: &str,
+        ok_extra: &[i64],
+    ) -> Result<T> {
+        let response = builder.send().await?;
         let status = response.status();
         let bytes = response.bytes().await?;
         let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| {
+            // 非 Envelope 形态的响应（网关 400 的纯文本等）通常带真实原因，打出来便于定位
+            let preview: String = String::from_utf8_lossy(&bytes).chars().take(300).collect();
+            eprintln!("[allpan] 123 云盘响应无法识别（HTTP {status}）：{preview}");
             if status.is_success() {
                 AppError::Api("123 云盘返回了无法识别的内容，可能是登录已失效".into())
             } else {
                 AppError::Api(format!("123 云盘请求失败（HTTP {status}）"))
             }
         })?;
-        // 登录接口成功码是 200，其它接口是 0
-        let ok = envelope.code == Some(0) || envelope.code == Some(200);
+        // 登录接口成功码是 200，其它接口是 0；少数接口有额外成功码
+        let ok = envelope.code == Some(0)
+            || envelope.code == Some(200)
+            || ok_extra.iter().any(|&c| envelope.code == Some(c));
         if !ok {
             let code = envelope.code.unwrap_or_default();
             if matches!(code, 401 | 410_011 | 410_047) || envelope.message.as_deref() == Some("token 失效") {
@@ -118,7 +164,12 @@ impl Pan123 {
             return Err(AppError::Api(format!("{message}（code {code}）")));
         }
         let data = envelope.data.unwrap_or(Value::Null);
-        Ok(serde_json::from_value(data)?)
+        Ok(serde_json::from_value(data.clone()).map_err(|e| {
+            // 字段解析失败时打出原始 data：服务端改键名 / 给 null 能一眼定位
+            let preview: String = data.to_string().chars().take(300).collect();
+            eprintln!("[allpan] 123 云盘响应字段解析失败：{e}；data：{preview}");
+            e
+        })?)
     }
 
     async fn get_json<T: DeserializeOwned>(&self, url: &str, path: &str, query: &[(&str, &str)]) -> Result<T> {
@@ -139,47 +190,13 @@ impl Pan123 {
         platform: &str,
         app_version: &str,
     ) -> Result<T> {
-        let (auth_key, auth_value) = make_sign(path);
         let builder = self
             .http
             .post(url)
-            .header("platform", platform)
-            .header("app-version", app_version)
-            .header("authorization", format!("Bearer {}", self.token()))
-            .header("loginuuid", self.login_uuid.as_str())
-            .header("auth-key", auth_key)
-            .header("auth-value", auth_value)
             .header(reqwest::header::CONTENT_TYPE, "application/json;charset=UTF-8")
             .json(&body);
-        self.call(builder, path).await
-    }
-
-    /// 回收站的 goapi1 接口：带登录态，签名 path 必须和 URL 路径一致
-    async fn recycle_post(&self, path: &str, body: Value) -> Result<Value> {
-        let (auth_key, auth_value) = make_sign(path);
-        let response = self
-            .http
-            .post(format!("{GOAPI}{path}"))
-            .header("platform", PLATFORM)
-            .header("app-version", APP_VERSION)
-            .header("authorization", format!("Bearer {}", self.token()))
-            .header("loginuuid", self.login_uuid.as_str())
-            .header("auth-key", auth_key)
-            .header("auth-value", auth_value)
-            .header(reqwest::header::CONTENT_TYPE, "application/json;charset=UTF-8")
-            .json(&body)
-            .send()
-            .await?;
-        let status = response.status();
-        let envelope: Envelope = response.json().await.map_err(|_| {
-            AppError::Api(format!("123 云盘请求失败（HTTP {status}）"))
-        })?;
-        if envelope.code != Some(0) && envelope.code != Some(200) {
-            let message =
-                envelope.message.filter(|m| !m.is_empty()).unwrap_or_else(|| "123 云盘接口返回错误".into());
-            return Err(AppError::Api(message));
-        }
-        Ok(envelope.data.unwrap_or(Value::Null))
+        let builder = self.request_with(builder, path, platform, app_version);
+        self.send_json(builder, path, &[]).await
     }
 
     /// 匿名请求（分享列表、mshare 转存）：不走签名，只检查响应外层
@@ -201,6 +218,18 @@ impl Pan123 {
         }
         let data = envelope.data.unwrap_or(Value::Null);
         Ok(serde_json::from_value(data)?)
+    }
+
+    /// 回收站列表项 → DriveFile；fid 就是纯 FileId（恢复 / 彻底删除都按它提交）
+    fn trash_entry_to_file(entry: Entry) -> DriveFile {
+        let is_dir = entry.r#type == 1;
+        DriveFile {
+            fid: entry.file_id,
+            name: entry.file_name,
+            is_dir,
+            size: (!is_dir).then_some(entry.size),
+            time: format_local(entry.trashed_at.as_deref().unwrap_or(entry.update_at.as_str())),
+        }
     }
 
     /// 个人盘文件列表，自动按游标翻页
@@ -306,6 +335,9 @@ impl Pan123 {
     }
 
     async fn upload(&self, parent_fid: &str, name: &str, src: &std::path::Path, ctx: UploadCtx) -> Result<()> {
+        // 调试钩子：ALLPAN_PAN123_API 指向本地字节探针（如 http://127.0.0.1:39273）时，
+        // 上传请求改发那里，用探针打印线上字节定位网关 400 的差异
+        let api = std::env::var("ALLPAN_PAN123_API").unwrap_or_else(|_| API.to_owned());
         let meta = fs::metadata(src).await?;
         let size = meta.len();
         if size == 0 {
@@ -314,7 +346,7 @@ impl Pan123 {
         let etag = md5_hex(src, size, &ctx).await?;
         let pre: UploadPre = self
             .post_json(
-                &format!("{API}/b/api/file/upload_request"),
+                &format!("{api}/b/api/file/upload_request"),
                 "/b/api/file/upload_request",
                 json!({
                     "driveId": 0,
@@ -326,7 +358,8 @@ impl Pan123 {
                     "type": 0,
                 }),
             )
-            .await?;
+            .await
+            .map_err(|e| step("发起上传", e))?;
         if pre.reuse {
             // 秒传成功
             (ctx.checkpoint)(None);
@@ -364,12 +397,12 @@ impl Pan123 {
                 body["uploadId"] = Value::Null;
             }
             let url = if single {
-                format!("{API}/b/api/file/s3_upload_object/auth")
+                format!("{api}/b/api/file/s3_upload_object/auth")
             } else {
-                format!("{API}/b/api/file/s3_repare_upload_parts_batch")
+                format!("{api}/b/api/file/s3_repare_upload_parts_batch")
             };
             let path = if single { "/b/api/file/s3_upload_object/auth" } else { "/b/api/file/s3_repare_upload_parts_batch" };
-            let auth: PresignData = self.post_json(&url, path, body).await?;
+            let auth: PresignData = self.post_json(&url, path, body).await.map_err(|e| step("分片签名", e))?;
             let presigned = auth
                 .presigned_urls
                 .get(&(index + 1).to_string())
@@ -396,7 +429,7 @@ impl Pan123 {
 
         let complete: Value = self
             .post_json(
-                &format!("{API}/b/api/file/upload_complete/v2"),
+                &format!("{api}/b/api/file/upload_complete/v2"),
                 "/b/api/file/upload_complete/v2",
                 json!({
                     "accessKeyId": pre.access_key,
@@ -412,7 +445,8 @@ impl Pan123 {
                     "uploadId": upload_id,
                 }),
             )
-            .await?;
+            .await
+            .map_err(|e| step("合并分片", e))?;
         // 合并响应可能丢失但实际已生效，file_info 里有最终 FileId
         let _ = complete;
         (ctx.checkpoint)(None);
@@ -812,36 +846,70 @@ impl Drive for Pan123 {
         })
     }
 
-    /// 回收站列表（goapi1 网页接口，Offset 分页）
+    /// 回收站列表：就是主列表接口带 trashed=true（官方回收站页的参数，v1/goapi 协议）
     async fn list_trash(&self) -> Result<Vec<DriveFile>> {
         let mut items = Vec::new();
-        let mut offset = 0u32;
+        let mut marker = String::from("0");
         for page in 1usize.. {
             super::check_page(page)?;
-            let path = "/a/api/restful/goapi1/file/recycle/list/query";
-            let page: RecycleListData = self
+            let page_num = page.to_string();
+            let page_data: ListData = self
                 .get_json(
-                    &format!("{GOAPI}{path}"),
-                    path,
-                    &[("Limit", "100"), ("Offset", offset.to_string().as_str())],
+                    &format!("{API}/b/api/file/list/new"),
+                    "/b/api/file/list/new",
+                    &[
+                        ("driveId", "0"),
+                        ("limit", "100"),
+                        ("next", marker.as_str()),
+                        ("orderBy", "trashed_at"),
+                        ("orderDirection", "desc"),
+                        ("parentFileId", "0"),
+                        ("trashed", "true"),
+                        ("Page", page_num.as_str()),
+                        ("event", "recycleListFile"),
+                    ],
                 )
                 .await?;
-            let count = page.list.len();
-            items.extend(page.list.into_iter().map(recycle_entry));
-            if count < 100 {
+            let count = page_data.info_list.len();
+            items.extend(page_data.info_list.into_iter().map(Self::trash_entry_to_file));
+            let next = page_data.next;
+            if count < 100 || next.is_empty() || next == "0" {
                 break;
             }
-            offset += 100;
+            marker = next;
         }
         Ok(items)
     }
 
-    /// 恢复回收站文件到原位置
+    /// 恢复回收站文件到原位置：和移入回收站共用 file/trash，operation=false + recycleRestore
     async fn restore(&self, fids: &[String]) -> Result<()> {
         if fids.is_empty() {
             return Ok(());
         }
-        self.recycle_post("/a/api/restful/goapi1/file/recycle/revert", json!({ "idList": fids }))
+        let info: Vec<Value> = fids
+            .iter()
+            .map(|f| {
+                // Go 后端的 FileId 是 uint64，必须传数字
+                let id = f.parse::<u64>().map_err(|_| AppError::Invalid(format!("无效的文件标识：{f}")))?;
+                Ok(json!({ "FileId": id }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let builder = self
+            .http
+            .post(format!("{API}/b/api/file/trash"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json;charset=UTF-8")
+            .json(&json!({
+                "driveId": 0,
+                "fileTrashInfoList": info,
+                "operation": false,
+                "event": "recycleRestore",
+                "operatePlace": 1,
+                "RequestSource": null,
+                "safeBox": false,
+            }));
+        // 官方前端 restore 的成功码是 {0, 1, 200}
+        let _: Value = self
+            .send_json(self.request_with(builder, "/b/api/file/trash", PLATFORM, APP_VERSION), "/b/api/file/trash", &[1])
             .await?;
         Ok(())
     }
@@ -850,13 +918,48 @@ impl Drive for Pan123 {
         if fids.is_empty() {
             return Ok(());
         }
-        self.recycle_post("/a/api/restful/goapi1/file/recycle/delete", json!({ "idList": fids }))
+        let list: Vec<Value> = fids
+            .iter()
+            .map(|f| {
+                let id = f.parse::<u64>().map_err(|_| AppError::Invalid(format!("无效的文件标识：{f}")))?;
+                Ok(json!({ "fileId": id }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let builder = self
+            .http
+            .post(format!("{API}/b/api/file/delete"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json;charset=UTF-8")
+            .json(&json!({
+                "fileIdList": list,
+                "event": "recycleDelete",
+                "operatePlace": 1,
+                "RequestSource": null,
+            }));
+        // 官方前端 delete 的成功码是 {0, 200, 7301}（7301 = 已删除、后台异步释放空间）
+        let _: Value = self
+            .send_json(
+                self.request_with(builder, "/b/api/file/delete", PLATFORM, APP_VERSION),
+                "/b/api/file/delete",
+                &[7301],
+            )
             .await?;
         Ok(())
     }
 
     async fn empty_trash(&self) -> Result<()> {
-        self.recycle_post("/a/api/restful/goapi1/file/recycle/clear", json!({})).await?;
+        let builder = self
+            .http
+            .post(format!("{API}/b/api/file/trash_delete_all"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json;charset=UTF-8")
+            .json(&json!({ "event": "recycleClear", "RequestSource": null }));
+        // 官方前端 clear 的成功码同 delete：{0, 200, 7301}
+        let _: Value = self
+            .send_json(
+                self.request_with(builder, "/b/api/file/trash_delete_all", PLATFORM, APP_VERSION),
+                "/b/api/file/trash_delete_all",
+                &[7301],
+            )
+            .await?;
         Ok(())
     }
 
@@ -949,8 +1052,50 @@ impl Pan123 {
     }
 }
 
-/// 账号密码登录，返回 JWT
+/// 123 登录页内置的 RSA 公钥模数（SPA chunk993 的 gn PEM 解析而来，2048 位，e=65537）
+const LOGIN_RSA_N_HEX: &str = "B2786EDDA6D286FCE1E2045674710A043CE9675AE2371C95C566DE3405904173E0489F98E855E18F8CD471BCCAAEFBF3D69500AC48B730564770797B18ED84618D9879C34E52422E2B923A56C2D1DC68B3FAD81EBD13324C6B2C4D9E78154FC714FEC8F2916938CCAE851BE2DDA5F83ACF9B671CD886013123E64803AF01070DF467895AB6C5F10E2EC3664B5DF65F1148993058B9C1269B27892A1CDE7ADDE83EAD98529D7F030615B70175E024C353F85C87BD78892AC85FB61CC0002B09C7444308280A75621AED1FC30A5E16DFC237B44131ECAA8C96A50F910621D935DD47610E844D303FDAD4D10114EAFAED289761F9BB2FD3BBF747EBE8446D2C7E81";
+
+/// 123 密码登录的 RSA 加密（PKCS#1 v1.5 type-02 填充），SPA 对账号和密码
+/// 都先加密再提交（明文提交会登录失败）；输出 base64(256 字节密文)
+fn login_encrypt(text: &str) -> Result<String> {
+    use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey};
+    // rsa 0.9 重导出的 BigUint 没有 from_str_radix，手动把模数十六进制解码成大端字节
+    let modulus = BigUint::from_bytes_be(
+        &(0..LOGIN_RSA_N_HEX.len() / 2)
+            .map(|i| u8::from_str_radix(&LOGIN_RSA_N_HEX[2 * i..2 * i + 2], 16).expect("内置模数是合法十六进制"))
+            .collect::<Vec<u8>>(),
+    );
+    let key = RsaPublicKey::new(modulus, BigUint::from(65537u64))
+        .map_err(|e| AppError::Internal(format!("123 登录公钥参数无效（{e}）")))?;
+    let mut rng = rand_core::OsRng;
+    let ciphertext = key
+        .encrypt(&mut rng, Pkcs1v15Encrypt, text.as_bytes())
+        .map_err(|_| AppError::Internal("123 登录加密失败：明文过长".into()))?;
+    Ok(STANDARD.encode(ciphertext))
+}
+
+/// 账号密码登录，返回 JWT。协议按官网 SPA 源码：手机号走 type:1、邮箱走
+/// type:2+operateType:2，账号和密码都要 RSA 加密；remember 开启可拿 90 天令牌
 async fn sign_in(http: &reqwest::Client, account: &str, password: &str) -> Result<String> {
+    let is_email = account.contains('@');
+    let body = if is_email {
+        json!({
+            "mail": login_encrypt(account)?,
+            "password": login_encrypt(password)?,
+            "type": 2,
+            "operateType": 2,
+            "remember": true,
+            "gray": true,
+        })
+    } else {
+        json!({
+            "passport": login_encrypt(account)?,
+            "password": login_encrypt(password)?,
+            "type": 1,
+            "remember": true,
+            "gray": true,
+        })
+    };
     let response = http
         .post(SIGN_IN_URL)
         .header("platform", PLATFORM)
@@ -959,7 +1104,7 @@ async fn sign_in(http: &reqwest::Client, account: &str, password: &str) -> Resul
         .header(reqwest::header::ORIGIN, "https://user.123pan.cn")
         .header(reqwest::header::REFERER, "https://user.123pan.cn/")
         .header(reqwest::header::USER_AGENT, WEB_UA)
-        .json(&json!({ "passport": account, "password": password, "remember": false }))
+        .json(&body)
         .send()
         .await?;
     let status = response.status();
@@ -967,11 +1112,16 @@ async fn sign_in(http: &reqwest::Client, account: &str, password: &str) -> Resul
     let envelope: Envelope = serde_json::from_slice(&bytes)
         .map_err(|_| AppError::Api(format!("123 云盘登录失败（HTTP {status}）")))?;
     if envelope.code != Some(200) {
+        let code = envelope.code.unwrap_or_default();
         let message = envelope
             .message
             .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| "账号或密码错误".into());
-        return Err(AppError::Invalid(format!("{message}（code {}）", envelope.code.unwrap_or_default())));
+            .unwrap_or_else(|| match code {
+                // 11000 = 账号不存在（官网此时引导注册）
+                11000 => "账号不存在，请先注册或改用短信验证码登录".into(),
+                _ => "账号或密码错误".into(),
+            });
+        return Err(AppError::Invalid(format!("{message}（code {code}）")));
     }
     let data: SignInData = serde_json::from_value(envelope.data.unwrap_or(Value::Null))?;
     let token = data.token;
@@ -979,6 +1129,106 @@ async fn sign_in(http: &reqwest::Client, account: &str, password: &str) -> Resul
         return Err(AppError::Invalid("登录成功但没有拿到有效的令牌".into()));
     }
     Ok(token)
+}
+
+/// 短信登录第一步：发送验证码。traceless 是阿里云验证码 SDK 的通过凭据，
+/// 由前端渲染官方验证码组件后回传（SceneId nqiwjmw1，参数按网页端抓包原样）。
+/// 成功时返回响应 data——里面的 Timestamp 票据登录时要一并提交
+pub async fn send_sms_code(http: &reqwest::Client, phone: &str, traceless: &str) -> Result<Value> {
+    let response = http
+        .post(VCODE_URL)
+        .header("platform", PLATFORM)
+        .header("app-version", APP_VERSION_SIGN_IN)
+        .header("loginuuid", uuid::Uuid::new_v4().to_string())
+        .header(reqwest::header::ORIGIN, "https://user.123pan.cn")
+        .header(reqwest::header::REFERER, "https://user.123pan.cn/")
+        .header(reqwest::header::USER_AGENT, WEB_UA)
+        .json(&json!({
+            "operation": 2,
+            "passport": phone,
+            "step": 1,
+            "event": 2,
+            "operateType": 0,
+            "aliVersion": 2,
+            "traceless": traceless,
+        }))
+        .send()
+        .await?;
+    let envelope: Envelope = read_login_envelope(response).await?;
+    if envelope.code != Some(0) {
+        let message =
+            envelope.message.filter(|m| !m.is_empty()).unwrap_or_else(|| "发送验证码失败".into());
+        return Err(AppError::Api(format!(
+            "{message}（code {}）",
+            envelope.code.unwrap_or_default()
+        )));
+    }
+    Ok(envelope.data.unwrap_or(Value::Null))
+}
+
+/// 短信登录第二步：直接 sign_in（网页端登录面板不经过 v_code/check，那是安全验证面板的流程）。
+/// body 必须带 type:3（手机验证码登录）——缺了服务端按密码登录处理就报验证码错误；
+/// time_stamp 是发码响应里的 Timestamp 票据，有就带上
+pub async fn sms_login(http: &reqwest::Client, phone: &str, code: &str, time_stamp: &str) -> Result<Credentials> {
+    let mut body = json!({
+        "passport": phone,
+        "v_code": code,
+        "type": 3,
+        "gray": true,
+        "remember": true,
+    });
+    if !time_stamp.is_empty() {
+        body["time_stamp"] = json!(time_stamp);
+    }
+    let response = http
+        .post(SIGN_IN_URL)
+        .header("platform", PLATFORM)
+        .header("app-version", APP_VERSION_SIGN_IN)
+        .header("loginuuid", uuid::Uuid::new_v4().to_string())
+        .header(reqwest::header::ORIGIN, "https://user.123pan.cn")
+        .header(reqwest::header::REFERER, "https://user.123pan.cn/")
+        .header(reqwest::header::USER_AGENT, WEB_UA)
+        .json(&body)
+        .send()
+        .await?;
+    let envelope: Envelope = read_login_envelope(response).await?;
+    if envelope.code != Some(200) {
+        let message = envelope.message.filter(|m| !m.is_empty()).unwrap_or_else(|| "登录失败".into());
+        return Err(AppError::Api(format!(
+            "{message}（code {}）",
+            envelope.code.unwrap_or_default()
+        )));
+    }
+    let data: SignInData = serde_json::from_value(envelope.data.unwrap_or(Value::Null))?;
+    if data.token.is_empty() || !data.token.contains('.') {
+        return Err(AppError::Api("登录成功但没有拿到有效的令牌".into()));
+    }
+    let mut credentials = Credentials::new();
+    credentials.insert("account".into(), phone.to_owned());
+    credentials.insert("token".into(), data.token);
+    Ok(credentials)
+}
+
+/// 登录域（user.123pan.cn）响应统一读成 Envelope；非 JSON 时给出可读错误
+async fn read_login_envelope(response: reqwest::Response) -> Result<Envelope> {
+    let status = response.status();
+    let bytes = response.bytes().await?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        if status.is_success() {
+            AppError::Api("123 云盘登录返回了无法识别的内容".into())
+        } else {
+            AppError::Api(format!("123 云盘登录失败（HTTP {status}）"))
+        }
+    })
+}
+
+/// 给上传各步骤的错误标上阶段，便于定位是哪一步被拒
+fn step(label: &str, e: AppError) -> AppError {
+    match e {
+        AppError::Api(m) => AppError::Api(format!("{label}失败：{m}")),
+        AppError::Json(m) => AppError::Api(format!("{label}失败：数据格式错误：{m}")),
+        other => other,
+    }
 }
 
 /// 请求签名（官方客户端算法）；ts 由调用方传入便于测试
@@ -1126,42 +1376,6 @@ struct ListData {
     next: String,
 }
 
-/// 回收站列表（goapi1）
-#[derive(Deserialize)]
-struct RecycleListData {
-    #[serde(default, rename = "recycleFileVOList")]
-    list: Vec<RecycleEntry>,
-}
-
-#[derive(Deserialize)]
-struct RecycleEntry {
-    #[serde(default, rename = "fileId")]
-    file_id: Value,
-    #[serde(default, rename = "fileName")]
-    file_name: String,
-    #[serde(default, rename = "isFolder")]
-    is_folder: bool,
-    #[serde(default, rename = "size")]
-    size: u64,
-    #[serde(default, rename = "trashTime")]
-    trash_time: Option<i64>,
-}
-
-fn recycle_entry(entry: RecycleEntry) -> DriveFile {
-    let id = match entry.file_id {
-        Value::String(s) => s,
-        Value::Number(n) => n.to_string(),
-        _ => String::new(),
-    };
-    DriveFile {
-        fid: id,
-        name: entry.file_name,
-        is_dir: entry.is_folder,
-        size: (!entry.is_folder).then_some(entry.size),
-        time: entry.trash_time.and_then(format_unix),
-    }
-}
-
 #[derive(Deserialize)]
 struct Entry {
     /// 列表接口发的是整数，分享接口有时是字符串
@@ -1181,6 +1395,9 @@ struct Entry {
     storage_node: String,
     #[serde(default, rename = "UpdateAt")]
     update_at: String,
+    /// 回收站列表的删除时间（普通列表没有）
+    #[serde(default, rename = "TrashedAt", alias = "trashed_at", deserialize_with = "super::lenient::opt_string")]
+    trashed_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1189,19 +1406,25 @@ struct UploadPre {
     file_id: Option<String>,
     #[serde(default, rename = "Reuse", alias = "reuse")]
     reuse: bool,
-    #[serde(default, rename = "AccessKeyId", alias = "accessKeyId")]
+    #[serde(default, rename = "AccessKeyId", alias = "accessKeyId", deserialize_with = "super::lenient::string")]
     access_key: String,
-    #[serde(default, rename = "SecretAccessKey", alias = "secretAccessKey")]
+    #[serde(default, rename = "SecretAccessKey", alias = "secretAccessKey", deserialize_with = "super::lenient::string")]
     secret_key: String,
-    #[serde(default, rename = "Bucket", alias = "bucket")]
+    #[serde(default, rename = "Bucket", alias = "bucket", deserialize_with = "super::lenient::string")]
     bucket: String,
-    #[serde(default, rename = "Key", alias = "key")]
+    #[serde(default, rename = "Key", alias = "key", deserialize_with = "super::lenient::string")]
     key: String,
-    #[serde(default, rename = "Endpoint", alias = "endpoint")]
+    #[serde(default, rename = "Endpoint", alias = "endpoint", deserialize_with = "super::lenient::string")]
     endpoint: String,
-    #[serde(default, rename = "StorageNode", alias = "storageNode")]
+    #[serde(default, rename = "StorageNode", alias = "storageNode", deserialize_with = "super::lenient::string")]
     storage_node: String,
-    #[serde(default, rename = "UploadId", alias = "uploadId")]
+    #[serde(
+        default,
+        rename = "UploadId",
+        alias = "uploadId",
+        alias = "preuploadId",
+        deserialize_with = "super::lenient::string"
+    )]
     upload_id: String,
 }
 
@@ -1318,6 +1541,16 @@ mod tests {
         let (k, v) = make_sign("/b/api/file/list/new");
         assert!((1..=8).contains(&k.len()), "auth-key {k}");
         assert_eq!(v.split('-').count(), 3);
+    }
+
+    #[test]
+    fn login_encrypt_shape() {
+        // PKCS1 v1.5 的填充含随机数：同一明文两次密文必须不同，密文固定 256 字节
+        let a = login_encrypt("13800000000").expect("加密失败");
+        let b = login_encrypt("13800000000").expect("加密失败");
+        assert_ne!(a, b, "两次密文相同说明没有随机填充");
+        let decoded = STANDARD.decode(&a).expect("密文不是合法 base64");
+        assert_eq!(decoded.len(), 256, "2048 位 RSA 密文应是 256 字节");
     }
 
     #[test]

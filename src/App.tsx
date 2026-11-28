@@ -2,7 +2,9 @@ import { useState } from "react";
 import { AddDriveDialog } from "@/components/dialogs/add-drive-dialog";
 import { FileBrowser } from "@/components/files/file-browser";
 import { HubPage } from "@/components/hub/hub-page";
+import { McpPage } from "@/components/hub/mcp-page";
 import { AppSidebar } from "@/components/layout/app-sidebar";
+import { CloseGuard } from "@/components/layout/close-guard";
 import { TitleBar } from "@/components/layout/title-bar";
 import { TitleBarSlotProvider } from "@/components/layout/title-bar-slot";
 import { Welcome } from "@/components/layout/welcome";
@@ -32,6 +34,7 @@ function App() {
   else if (shown.type === "settings") content = <SettingsPage />;
   else if (shown.type === "shareLink") content = <ShareLinkPage />;
   else if (shown.type === "hub") content = <HubPage />;
+  else if (shown.type === "mcp") content = <McpPage onOpenHub={() => setView({ type: "hub" })} />;
   else if (shownDrive && shown.type === "trash") {
     content = (
       <TrashPage
@@ -66,6 +69,7 @@ function App() {
           onOpenChange={setAddOpen}
           onAdded={(drive) => setView({ type: "drive", driveId: drive.id })}
         />
+        <CloseGuard />
       </SidebarProvider>
     </TitleBarSlotProvider>
   );

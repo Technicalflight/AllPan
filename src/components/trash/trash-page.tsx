@@ -1,16 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { FileTile } from "@/components/common/file-icon";
 import { ErrorView, InlineError, LoadingView, StateView } from "@/components/common/state-view";
 import { TrashEmptyArt } from "@/components/common/illustrations";
+import { BaiduSmsVerifyDialog } from "@/components/dialogs/baidu-sms-verify-dialog";
 import { ConfirmDialog } from "@/components/dialogs/confirm-dialog";
 import { PageHeader } from "@/components/layout/page-header";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
-import { api, errorMessage } from "@/lib/api";
+import { ApiError, api, errorMessage } from "@/lib/api";
 import { formatSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/store/app-store";
@@ -29,11 +31,18 @@ export function TrashPage({ drive, onBack }: { drive: DriveAccount; onBack: () =
   // 弹窗关闭时保留内容，避免关闭动画期间标题闪空
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  // 百度风控：短信验证对话框（passport getapi → 发送 → 校验）
+  const [smsOpen, setSmsOpen] = useState(false);
+  // 最近一次 run 的参数，短信验证通过后重放被风控拦下的操作
+  const lastRunRef = useRef<Parameters<typeof run> | null>(null);
+  // 网盘本身不支持回收站管理（蓝奏云 / 本地 / WebDAV 等）：按空态展示，不报错
+  const [unsupported, setUnsupported] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setUnsupported(false);
     api
       .listTrash(drive.id)
       .then(
@@ -43,7 +52,14 @@ export function TrashPage({ drive, onBack }: { drive: DriveAccount; onBack: () =
           // 列表变了，去掉已经不存在的选中项
           setSelected((prev) => new Set(list.filter((f) => prev.has(f.fid)).map((f) => f.fid)));
         },
-        (e: unknown) => !cancelled && setError(errorMessage(e)),
+        (e: unknown) => {
+          if (cancelled) return;
+          if (e instanceof ApiError && e.code === "unsupported") {
+            setUnsupported(true);
+          } else {
+            setError(errorMessage(e));
+          }
+        },
       )
       .finally(() => !cancelled && setLoading(false));
     return () => {
@@ -80,6 +96,7 @@ export function TrashPage({ drive, onBack }: { drive: DriveAccount; onBack: () =
 
   async function run(action: () => Promise<void>, done: string, failed: string, fids: string[] | "all") {
     if (busy) return;
+    lastRunRef.current = [action, done, failed, fids];
     setBusy(true);
     try {
       await action();
@@ -91,12 +108,31 @@ export function TrashPage({ drive, onBack }: { drive: DriveAccount; onBack: () =
       }
       toast.success(done);
     } catch (e) {
-      toast.error(failed, { description: errorMessage(e) });
+      const message = errorMessage(e);
+      toast.error(failed, { description: message });
+      // 百度风控：弹出短信验证对话框，走 passport 的 getapi → 发送 → 校验协议
+      if (drive.kind === "baidu" && message.includes("安全验证")) {
+        setSmsOpen(true);
+        return;
+      }
+      // 移动云盘的恢复 / 彻底删除端点未收录：一键打开网页版回收站，用网页会话完成
+      if (drive.kind === "c139" && (message.includes("未收录") || message.includes("暂未支持"))) {
+        toast.info("已在浏览器打开移动云盘网页版：请在「回收站」里完成操作，完成后回来刷新列表");
+        void openUrl("https://yun.139.com/").catch(() => {});
+        return;
+      }
       // 部分成功时列表已经变了
       reload();
     } finally {
       setBusy(false);
     }
+  }
+
+  // 短信验证通过后重放刚才被风控拦下的操作
+  function onSmsVerified() {
+    toast.success("验证通过，正在重试");
+    const last = lastRunRef.current;
+    if (last) void run(...last);
   }
 
   function restore(targets: DriveFile[]) {
@@ -149,7 +185,9 @@ export function TrashPage({ drive, onBack }: { drive: DriveAccount; onBack: () =
   }
 
   let content;
-  if (files === null) {
+  if (unsupported) {
+    content = <StateView art={<TrashEmptyArt />} title="暂未支持回收站" description="该网盘暂时没有回收站管理能力" />;
+  } else if (files === null) {
     content = error ? <ErrorView message={error} onRetry={reload} /> : <LoadingView />;
   } else if (sorted.length === 0) {
     content = <StateView art={<TrashEmptyArt />} title="回收站是空的" description="删除的文件会先放在这里，可以随时恢复" />;
@@ -277,6 +315,13 @@ export function TrashPage({ drive, onBack }: { drive: DriveAccount; onBack: () =
 
       {error && files !== null && <InlineError message={error} />}
       <ScrollArea className="min-h-0 flex-1">{content}</ScrollArea>
+
+      <BaiduSmsVerifyDialog
+        open={smsOpen}
+        onOpenChange={setSmsOpen}
+        driveId={drive.id}
+        onVerified={onSmsVerified}
+      />
 
       <ConfirmDialog
         open={confirmOpen}

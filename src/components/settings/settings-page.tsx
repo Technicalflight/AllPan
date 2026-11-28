@@ -12,7 +12,13 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { useAppStore } from "@/store/app-store";
+import type { CloseAction } from "@/types/drive";
 
+const CLOSE_ACTION_ITEMS: { value: CloseAction; label: string }[] = [
+  { value: "ask", label: "每次询问" },
+  { value: "tray", label: "隐藏到托盘" },
+  { value: "exit", label: "退出程序" },
+];
 const CONCURRENCY_ITEMS = [1, 2, 3, 4, 5].map((n) => ({ value: String(n), label: `${n} 个` }));
 const CONNECTION_ITEMS = [1, 2, 4, 8, 16, 32].map((n) => ({ value: String(n), label: `${n} 个` }));
 /** 单位 KB/s */
@@ -149,6 +155,24 @@ export function SettingsPage() {
                 checked={settings.confirmDelete}
                 onCheckedChange={(checked) => updateSettings({ confirmDelete: checked })}
               />
+            </Row>
+            <Row label="关闭窗口时" description="隐藏到托盘后传输和集中盘继续在后台运行，单击托盘图标重新打开">
+              <Select
+                items={CLOSE_ACTION_ITEMS}
+                value={settings.closeAction}
+                onValueChange={(v) => v != null && updateSettings({ closeAction: v as CloseAction })}
+              >
+                <SelectTrigger className="w-32">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {CLOSE_ACTION_ITEMS.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </Row>
           </Section>
 

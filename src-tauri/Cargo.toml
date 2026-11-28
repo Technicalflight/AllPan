@@ -18,7 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,7 +26,7 @@ tokio = { version = "1", features = ["sync", "fs", "io-util", "macros", "time", 
 tokio-util = "0.7"
 futures-util = "0.3"
 bytes = "1"
-reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
+reqwest = { version = "0.12", features = ["json", "stream", "multipart", "cookies", "gzip", "brotli", "deflate", "rustls-tls"] }
 async-trait = "0.1"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
@@ -62,10 +62,30 @@ flate2 = "1"
 regex = "1"
 # 集中盘：对外的 HTTP 服务（REST + WebDAV）
 axum = "0.8"
+# 从浏览器导入网盘账号：读本机 Chrome / Edge 的 Cookies 数据库（SQLite）
+rusqlite = { version = "0.32", features = ["bundled"] }
+# 浏览器的 v10 Cookie 用 AES-256-GCM 加密
+aes-gcm = "0.10"
+# 浏览器代解路径（v20 应用级加密）：通过 DevTools 协议读无头浏览器吐出的明文 Cookie
+tokio-tungstenite = "0.24"
+# 浏览器 localStorage（阿里云盘 / 迅雷的刷新令牌）存在 LevelDB 里，纯 Rust 读取
+rusty-leveldb = "3"
+# 天翼云盘登录：账号密码要 RSA(PKCS1v15) 加密后提交
+rsa = "0.9"
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 # 凭据存进系统凭据管理器，各平台需要显式启用后端，否则会退回到内存里的 mock 存储
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+# DPAPI 解出 v10 密钥、CreateProcessW 拉起无头浏览器、ToolHelp 找浏览器进程、温和关窗
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

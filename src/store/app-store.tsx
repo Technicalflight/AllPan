@@ -50,6 +50,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   speedLimit: 0,
   notify: true,
   confirmDelete: true,
+  closeAction: "ask",
   viewMode: "list",
 };
 /** 上传完成后延迟刷新目标目录，同一目录连续完成多个文件时只刷新一次 */
@@ -68,6 +69,7 @@ function loadSettings(): AppSettings {
       notify: typeof parsed.notify === "boolean" ? parsed.notify : DEFAULT_SETTINGS.notify,
       confirmDelete:
         typeof parsed.confirmDelete === "boolean" ? parsed.confirmDelete : DEFAULT_SETTINGS.confirmDelete,
+      closeAction: parsed.closeAction === "tray" || parsed.closeAction === "exit" ? parsed.closeAction : "ask",
       viewMode: parsed.viewMode === "grid" ? "grid" : "list",
     };
   } catch {

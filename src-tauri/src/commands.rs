@@ -11,6 +11,7 @@ use crate::drive::alipan_qr::{self, QrSession, QrStatus};
 use crate::drive::web_qr::{self, Session as WebQrSession};
 use crate::drive::sms_login;
 use crate::drive::{DriveFile, DriveKind, OpenedShare, ShareLink, ShareOptions};
+use crate::oauth_login;
 use crate::share_link::{self, ParsedShare};
 use crate::error::{AppError, Result};
 use crate::preview::{Preview, TextPreview};
@@ -109,8 +110,35 @@ pub async fn qr_poll(
             web_qr::Outcome::Scanned => QrPoll::Scanned,
             web_qr::Outcome::Expired => QrPoll::Expired,
             web_qr::Outcome::Canceled => QrPoll::Canceled,
-            web_qr::Outcome::Confirmed(cookie) => {
-                let credentials = Credentials::from([("cookie".to_owned(), cookie)]);
+            web_qr::Outcome::Confirmed(credentials) => {
+                let credentials: Credentials = serde_json::from_value(credentials)
+                    .map_err(|e| AppError::Internal(format!("扫码凭据格式异常（{e}）")))?;
+                QrPoll::Confirmed { drive: manager.add(kind, &name, credentials).await? }
+            }
+        })
+    }
+    .await)
+}
+
+/// OAuth 登录第一步：打开系统浏览器的授权页，并启动本地回环回调服务
+#[tauri::command]
+pub async fn oauth_start(kind: DriveKind) -> Result<serde_json::Value> {
+    logged("oauth_start", oauth_login::start(kind).await)
+}
+
+/// OAuth 登录轮询：用户在浏览器完成授权后拿到凭据并直接添加账号
+#[tauri::command]
+pub async fn oauth_poll(
+    manager: State<'_, DriveManager>,
+    kind: DriveKind,
+    name: String,
+) -> Result<QrPoll> {
+    logged("oauth_poll", async {
+        Ok(match oauth_login::poll(kind)? {
+            oauth_login::Outcome::Waiting => QrPoll::Waiting,
+            oauth_login::Outcome::Confirmed(credentials) => {
+                let credentials: Credentials = serde_json::from_value(credentials)
+                    .map_err(|e| AppError::Internal(format!("OAuth 凭据格式异常（{e}）")))?;
                 QrPoll::Confirmed { drive: manager.add(kind, &name, credentials).await? }
             }
         })
@@ -120,8 +148,17 @@ pub async fn qr_poll(
 
 /// 短信验证码登录第一步：发验证码，返回的会话在确认时原样传回
 #[tauri::command]
-pub async fn sms_send(manager: State<'_, DriveManager>, kind: DriveKind, mobile: String) -> Result<serde_json::Value> {
-    logged("sms_send", sms_login::send(manager.http(), kind, &mobile).await)
+pub async fn sms_send(
+    manager: State<'_, DriveManager>,
+    kind: DriveKind,
+    mobile: String,
+    // 123 云盘的发码要求阿里云验证码凭据（前端渲染官方验证码组件后回传）
+    captcha: Option<String>,
+) -> Result<serde_json::Value> {
+    logged(
+        "sms_send",
+        sms_login::send(manager.http(), kind, &mobile, captcha.as_deref().unwrap_or_default()).await,
+    )
 }
 
 /// 短信验证码登录第二步：验证码确认后直接添加账号
@@ -148,6 +185,31 @@ pub fn remove_drive(manager: State<'_, DriveManager>, drive_id: String) -> Resul
 #[tauri::command]
 pub async fn refresh_quota(manager: State<'_, DriveManager>, drive_id: String) -> Result<DriveAccount> {
     logged("refresh_quota", manager.refresh_quota(&drive_id).await)
+}
+
+/// 百度安全验证：读取待完成挑战的绑定手机（passport getapi），没有待完成挑战时报错
+#[tauri::command]
+pub async fn baidu_verify_sms_info(manager: State<'_, DriveManager>, drive_id: String) -> Result<String> {
+    logged("baidu_verify_sms_info", crate::baidu_verify::sms_info(manager.http(), &drive_id).await)
+}
+
+/// 百度安全验证：向绑定手机发送短信验证码（passport send）
+#[tauri::command]
+pub async fn baidu_verify_sms_send(manager: State<'_, DriveManager>, drive_id: String) -> Result<()> {
+    logged("baidu_verify_sms_send", crate::baidu_verify::sms_send(manager.http(), &drive_id).await)
+}
+
+/// 百度安全验证：校验用户输入的短信验证码（passport check），通过后重试原操作即可放行
+#[tauri::command]
+pub async fn baidu_verify_sms_check(
+    manager: State<'_, DriveManager>,
+    drive_id: String,
+    code: String,
+) -> Result<()> {
+    logged(
+        "baidu_verify_sms_check",
+        crate::baidu_verify::sms_check(manager.http(), &drive_id, &code).await,
+    )
 }
 
 #[tauri::command]
