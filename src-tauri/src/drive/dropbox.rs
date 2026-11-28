@@ -31,7 +31,7 @@ const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 const TOKEN_MARGIN: Duration = Duration::from_secs(300);
 
 pub struct Dropbox {
-    http: reqwest::Client,
+    net: crate::net_proxy::SwitchingClient,
     account_id: String,
     credentials: Credentials,
     client_id: String,
@@ -42,14 +42,16 @@ pub struct Dropbox {
 }
 
 impl Dropbox {
-    pub async fn login(http: reqwest::Client, account_id: String, credentials: &Credentials) -> Result<Self> {
+    pub async fn login(_http: reqwest::Client, account_id: String, credentials: &Credentials) -> Result<Self> {
+        // 专用客户端：Dropbox 网关对共享客户端的 h2/默认 TLS 栈组合会返回
+        // HTTP 500（pan123/天翼同款网关兼容模式），固定 HTTP/1.1 并实时跟随代理
         let refresh = credentials
             .get("refreshToken")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::Auth("缺少 Dropbox 的刷新令牌，请重新登录".into()))?;
         let drive = Self {
-            http,
+            net: crate::net_proxy::SwitchingClient::with_http1(true)?,
             account_id,
             credentials: credentials.clone(),
             client_id: credentials
@@ -97,9 +99,8 @@ impl Dropbox {
             }
         }
         let refresh = self.refresh_token.lock().expect("rt lock").clone();
-        let response = self
-            .http
-            .post(OAUTH_TOKEN)
+        let response = self.net.client()
+                        .post(OAUTH_TOKEN)
             .basic_auth(&self.client_id, Some(&self.client_secret))
             .form(&[
                 ("grant_type", "refresh_token"),
@@ -152,12 +153,44 @@ impl Dropbox {
         self.read_json(response, step).await
     }
 
+    /// rpc 的带请求体记录版本
+    async fn rpc_with_body<F, Fut>(&self, step: &str, request_body: &Value, build: F) -> Result<Value>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+    {
+        let token = self.ensure_access().await?;
+        let response = build(token).await?;
+        if response.status().as_u16() == 401 {
+            let token = self.force_refresh().await?;
+            let response = build(token).await?;
+            return self.read_json_with_body(response, step, Some(request_body)).await;
+        }
+        self.read_json_with_body(response, step, Some(request_body)).await
+    }
+
     /// Dropbox 错误形态是 error_summary（409 等业务冲突也走这里）
     async fn read_json(&self, response: reqwest::Response, step: &str) -> Result<Value> {
+        self.read_json_with_body(response, step, None).await
+    }
+
+    /// 带请求体记录的版本：500/协议错误时把发出的 JSON 打进日志方便对照
+    async fn read_json_with_body(
+        &self,
+        response: reqwest::Response,
+        step: &str,
+        request_body: Option<&Value>,
+    ) -> Result<Value> {
         let status = response.status();
         let bytes = response.bytes().await?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
             let head = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]);
+            if let Some(body) = request_body {
+                eprintln!(
+                    "[allpan] Dropbox {step} 请求体：{}",
+                    serde_json::to_string(body).unwrap_or_default()
+                );
+            }
             eprintln!("[allpan] Dropbox {step} 的响应无法解析（HTTP {}）：{head}", status.as_u16());
             AppError::Api(format!("Dropbox {step}失败：返回了无法识别的内容（HTTP {}）", status.as_u16()))
         })?;
@@ -167,14 +200,21 @@ impl Dropbox {
         Ok(value)
     }
 
-    /// Dropbox API 的路径：fid "/" 就是根，其余原样传
+    /// Dropbox API 的路径：根目录用空串（""），其余原样传。
+    /// 前端的根 fid 是 "root"/"/"——"root" 会被 Dropbox 当成字面文件夹名而 500
     fn api_path(fid: &str) -> String {
         let fid = fid.trim();
-        if fid.is_empty() || fid == "/" {
+        if fid.is_empty() || fid == "/" || fid == "root" {
             String::new()
         } else {
-            fid.to_owned()
+            fid.trim_end_matches('/').to_owned()
         }
+    }
+
+    /// 拼子路径：父路径走 api_path 归一（根目录直接 "/name"）
+    fn join(parent_fid: &str, name: &str) -> String {
+        let parent = Self::api_path(parent_fid);
+        format!("{parent}/{name}")
     }
 
     fn entry_to_file(entry: &Value) -> Option<DriveFile> {
@@ -195,7 +235,7 @@ impl Drive for Dropbox {
     async fn quota(&self) -> Result<Quota> {
         let value = self
             .rpc("读取容量", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{API}/users/get_space_usage"))
                     .bearer_auth(token)
                     .send()
@@ -213,12 +253,13 @@ impl Drive for Dropbox {
     async fn list(&self, fid: &str) -> Result<Vec<DriveFile>> {
         let path = Self::api_path(fid);
         let mut out = Vec::new();
+        let request_body = json!({ "path": path, "limit": 500 });
         let first = self
-            .rpc("读取列表", |token| {
-                self.http
+            .rpc_with_body("读取列表", &request_body, |token| {
+                self.net.client()
                     .post(format!("{API}/files/list_folder"))
                     .bearer_auth(token)
-                    .json(&json!({ "path": path, "limit": 500, "include_non_downloadable_files": false }))
+                    .json(&request_body)
                     .send()
             })
             .await?;
@@ -237,7 +278,7 @@ impl Drive for Dropbox {
                 .to_owned();
             current = self
                 .rpc("读取列表分页", |token| {
-                    self.http
+                    self.net.client()
                         .post(format!("{API}/files/list_folder/continue"))
                         .bearer_auth(token)
                         .json(&json!({ "cursor": cursor }))
@@ -248,10 +289,10 @@ impl Drive for Dropbox {
     }
 
     async fn create_folder(&self, parent_fid: &str, name: &str) -> Result<DriveFile> {
-        let path = format!("{}/{}", parent_fid.trim_end_matches('/'), name);
+        let path = Self::join(parent_fid, name);
         let value = self
             .rpc("新建文件夹", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{API}/files/create_folder_v2"))
                     .bearer_auth(token)
                     .json(&json!({ "path": path, "autorename": true }))
@@ -262,11 +303,12 @@ impl Drive for Dropbox {
     }
 
     async fn rename(&self, fid: &str, name: &str) -> Result<()> {
-        let parent = fid.trim_end_matches('/').rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        let to = format!("{parent}/{name}");
+        let api = Self::api_path(fid);
+        let parent = api.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let to = if parent.is_empty() { format!("/{name}") } else { format!("{parent}/{name}") };
         // autorename: 目标同名时服务端自动改名，避免 409 冲突
         self.rpc("重命名", |token| {
-            self.http
+            self.net.client()
                 .post(format!("{API}/files/move_v2"))
                 .bearer_auth(token)
                 .json(&json!({ "from_path": fid, "to_path": to, "autorename": true }))
@@ -280,7 +322,7 @@ impl Drive for Dropbox {
     async fn delete(&self, fids: &[String]) -> Result<()> {
         for fid in fids {
             self.rpc("删除", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{API}/files/delete_v2"))
                     .bearer_auth(token)
                     .json(&json!({ "path": fid }))
@@ -295,7 +337,7 @@ impl Drive for Dropbox {
     async fn download_link(&self, fid: &str) -> Result<DownloadLink> {
         let value = self
             .rpc("获取下载地址", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{API}/files/get_temporary_link"))
                     .bearer_auth(token)
                     .json(&json!({ "path": fid }))
@@ -318,14 +360,13 @@ impl Drive for Dropbox {
 
     async fn upload(&self, parent_fid: &str, name: &str, src: &Path, ctx: UploadCtx) -> Result<()> {
         let size = tokio::fs::metadata(src).await?.len();
-        let path = format!("{}/{}", parent_fid.trim_end_matches('/'), name);
+        let path = Self::join(parent_fid, name);
         // 空文件走单请求 upload（会话流表达不了 0 字节区间）
         if size == 0 {
             let token = self.ensure_access().await?;
             let arg = json!({ "path": path, "mode": "add", "autorename": true, "mute": false });
-            let response = self
-                .http
-                .post(format!("{CONTENT}/files/upload"))
+            let response = self.net.client()
+                    .post(format!("{CONTENT}/files/upload"))
                 .bearer_auth(token)
                 .header("Dropbox-API-Arg", arg.to_string())
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -338,9 +379,8 @@ impl Drive for Dropbox {
         }
         // 可恢复会话：start → append_v2 → finish；官方单请求上限 150MiB，会话流无此限制
         let token = self.ensure_access().await?;
-        let start = self
-            .http
-            .post(format!("{CONTENT}/files/upload_session/start"))
+        let start = self.net.client()
+                        .post(format!("{CONTENT}/files/upload_session/start"))
             .bearer_auth(token)
             .header("Dropbox-API-Arg", json!({ "close": false }).to_string())
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -363,9 +403,8 @@ impl Drive for Dropbox {
             if ctx.cancel.is_cancelled() {
                 // 取消时结束会话，服务端丢弃半成品
                 let token = self.ensure_access().await?;
-                let _ = self
-                    .http
-                    .post(format!("{CONTENT}/files/upload_session/finish"))
+                let _ = self.net.client()
+                            .post(format!("{CONTENT}/files/upload_session/finish"))
                     .bearer_auth(token)
                     .header("Dropbox-API-Arg", json!({
                         "cursor": { "session_id": session_id, "offset": uploaded },
@@ -388,9 +427,8 @@ impl Drive for Dropbox {
                 json!({ "cursor": { "session_id": session_id, "offset": uploaded }, "close": false })
             };
             let token = self.ensure_access().await?;
-            let mut response = self
-                .http
-                .post(if last {
+            let mut response = self.net.client()
+                    .post(if last {
                     format!("{CONTENT}/files/upload_session/finish")
                 } else {
                     format!("{CONTENT}/files/upload_session/append_v2")
@@ -406,9 +444,8 @@ impl Drive for Dropbox {
             if status.as_u16() == 429 || status.as_u16() >= 500 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let token = self.ensure_access().await?;
-                response = self
-                    .http
-                    .post(if last {
+                response = self.net.client()
+                            .post(if last {
                         format!("{CONTENT}/files/upload_session/finish")
                     } else {
                         format!("{CONTENT}/files/upload_session/append_v2")
@@ -443,7 +480,7 @@ impl Drive for Dropbox {
         }
         let result = self
             .rpc("创建分享", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{API}/sharing/create_shared_link_with_settings"))
                     .bearer_auth(token)
                     .json(&json!({
@@ -459,7 +496,7 @@ impl Drive for Dropbox {
             Err(AppError::Api(message)) if message.contains("shared_link_already_exists") => {
                 let value = self
                     .rpc("查询分享", |token| {
-                        self.http
+                        self.net.client()
                             .post(format!("{API}/sharing/list_shared_links"))
                             .bearer_auth(token)
                             .json(&json!({ "path": fid, "direct_only": true }))
@@ -480,12 +517,11 @@ impl Drive for Dropbox {
     }
 
     async fn move_files(&self, fids: &[String], target_fid: &str) -> Result<()> {
-        let base = target_fid.trim_end_matches('/');
         for fid in fids {
-            let name = fid.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-            let to = format!("{base}/{name}");
+            let name = Self::api_path(fid).rsplit('/').next().unwrap_or_default().to_owned();
+            let to = Self::join(target_fid, &name);
             self.rpc("移动", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{API}/files/move_v2"))
                     .bearer_auth(token)
                     .json(&json!({ "from_path": fid, "to_path": to, "autorename": true }))
@@ -497,12 +533,11 @@ impl Drive for Dropbox {
     }
 
     async fn copy_files(&self, fids: &[String], target_fid: &str) -> Result<()> {
-        let base = target_fid.trim_end_matches('/');
         for fid in fids {
-            let name = fid.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-            let to = format!("{base}/{name}");
+            let name = Self::api_path(fid).rsplit('/').next().unwrap_or_default().to_owned();
+            let to = Self::join(target_fid, &name);
             self.rpc("复制", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{API}/files/copy_v2"))
                     .bearer_auth(token)
                     .json(&json!({ "from_path": fid, "to_path": to, "autorename": true }))
@@ -532,7 +567,7 @@ impl Drive for Dropbox {
     async fn search(&self, keyword: &str) -> Result<Vec<DriveFile>> {
         let value = self
             .rpc("搜索", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{API}/files/search_v2"))
                     .bearer_auth(token)
                     .json(&json!({
@@ -556,5 +591,28 @@ impl Drive for Dropbox {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_path_normalizes_root_markers() {
+        // 前端根 fid 有 "root"/"/" 两种形态；Dropbox API 的根路径是空串，
+        // 传字面 "root" 会被当成名为 root 的文件夹（实测 HTTP 500）
+        assert_eq!(Dropbox::api_path("root"), "");
+        assert_eq!(Dropbox::api_path("/"), "");
+        assert_eq!(Dropbox::api_path(""), "");
+        assert_eq!(Dropbox::api_path("/文档"), "/文档");
+        assert_eq!(Dropbox::api_path("/Docs/file.txt"), "/Docs/file.txt");
+    }
+
+    #[test]
+    fn join_builds_paths() {
+        assert_eq!(Dropbox::join("root", "a.txt"), "/a.txt");
+        assert_eq!(Dropbox::join("/", "a.txt"), "/a.txt");
+        assert_eq!(Dropbox::join("/Docs", "a.txt"), "/Docs/a.txt");
     }
 }

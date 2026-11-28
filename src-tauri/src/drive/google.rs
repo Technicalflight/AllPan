@@ -33,7 +33,7 @@ const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 const TOKEN_MARGIN: Duration = Duration::from_secs(300);
 
 pub struct GoogleDrive {
-    http: reqwest::Client,
+    net: crate::net_proxy::SwitchingClient,
     account_id: String,
     credentials: Credentials,
     client_id: String,
@@ -44,14 +44,14 @@ pub struct GoogleDrive {
 }
 
 impl GoogleDrive {
-    pub async fn login(http: reqwest::Client, account_id: String, credentials: &Credentials) -> Result<Self> {
+    pub async fn login(_http: reqwest::Client, account_id: String, credentials: &Credentials) -> Result<Self> {
         let refresh = credentials
             .get("refreshToken")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::Auth("缺少 Google Drive 的刷新令牌，请重新登录".into()))?;
         let drive = Self {
-            http,
+            net: crate::net_proxy::SwitchingClient::new()?, 
             account_id,
             credentials: credentials.clone(),
             client_id: credentials
@@ -99,9 +99,8 @@ impl GoogleDrive {
             }
         }
         let refresh = self.refresh_token.lock().expect("rt lock").clone();
-        let response = self
-            .http
-            .post(OAUTH_TOKEN)
+        let response = self.net.client()
+                        .post(OAUTH_TOKEN)
             .form(&[
                 ("client_id", self.client_id.as_str()),
                 ("client_secret", self.client_secret.as_str()),
@@ -194,7 +193,7 @@ impl GoogleDrive {
             if !page_token.is_empty() {
                 url.push_str(&format!("&pageToken={page_token}"));
             }
-            let value = self.api(step, |token| self.http.get(&url).bearer_auth(token).send()).await?;
+            let value = self.api(step, |token| self.net.client().get(&url).bearer_auth(token).send()).await?;
             if let Some(files) = value.get("files").and_then(Value::as_array) {
                 out.extend(files.iter().filter_map(Self::file_to_entry));
             }
@@ -212,9 +211,8 @@ impl GoogleDrive {
 impl GoogleDrive {
     async fn delete_one(&self, fid: &str) -> Result<()> {
         let token = self.ensure_access().await?;
-        let response = self
-            .http
-            .delete(format!("{DRIVE_API}/files/{fid}?supportsAllDrives=false"))
+        let response = self.net.client()
+                        .delete(format!("{DRIVE_API}/files/{fid}?supportsAllDrives=false"))
             .bearer_auth(token)
             .send()
             .await?;
@@ -236,7 +234,7 @@ impl Drive for GoogleDrive {
     async fn quota(&self) -> Result<Quota> {
         let value = self
             .api("读取容量", |token| {
-                self.http
+                self.net.client()
                     .get(format!("{DRIVE_API}/about?fields=storageQuota"))
                     .bearer_auth(token)
                     .send()
@@ -257,7 +255,7 @@ impl Drive for GoogleDrive {
     async fn create_folder(&self, parent_fid: &str, name: &str) -> Result<DriveFile> {
         let value = self
             .api("新建文件夹", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{DRIVE_API}/files?fields=id,name,mimeType"))
                     .bearer_auth(token)
                     .json(&json!({ "name": name, "mimeType": FOLDER_MIME, "parents": [parent_fid] }))
@@ -269,7 +267,7 @@ impl Drive for GoogleDrive {
 
     async fn rename(&self, fid: &str, name: &str) -> Result<()> {
         self.api("重命名", |token| {
-            self.http
+            self.net.client()
                 .patch(format!("{DRIVE_API}/files/{fid}?fields=id"))
                 .bearer_auth(token)
                 .json(&json!({ "name": name }))
@@ -302,7 +300,7 @@ impl Drive for GoogleDrive {
         let token = self.ensure_access().await?;
         let value = self
             .api("读取文件信息", |token| {
-                self.http
+                self.net.client()
                     .get(format!("{DRIVE_API}/files/{fid}?fields=id,name,size,mimeType"))
                     .bearer_auth(token)
                     .send()
@@ -325,9 +323,8 @@ impl Drive for GoogleDrive {
         let size = tokio::fs::metadata(src).await?.len();
         // 可恢复上传：POST 拿会话地址，再分片 PUT（Google 用 308 表示继续）
         let token = self.ensure_access().await?;
-        let response = self
-            .http
-            .post(format!("{DRIVE_UPLOAD}/files?uploadType=resumable&fields=id"))
+        let response = self.net.client()
+                        .post(format!("{DRIVE_UPLOAD}/files?uploadType=resumable&fields=id"))
             .bearer_auth(token)
             .header("X-Upload-Content-Length", size.to_string())
             .json(&json!({ "name": name, "parents": [parent_fid], "mimeType": "application/octet-stream" }))
@@ -350,9 +347,8 @@ impl Drive for GoogleDrive {
         let mut file = tokio::fs::File::open(src).await?;
         let mut uploaded: u64 = 0;
         if size == 0 {
-            let response = self
-                .http
-                .put(&session_url)
+            let response = self.net.client()
+                    .put(&session_url)
                 .header("Content-Range", "bytes */0")
                 .body(Vec::new())
                 .send()
@@ -365,7 +361,7 @@ impl Drive for GoogleDrive {
         use tokio::io::AsyncReadExt;
         loop {
             if ctx.cancel.is_cancelled() {
-                let _ = self.http.delete(&session_url).send().await;
+                let _ = self.net.client().delete(&session_url).send().await;
                 return Err(AppError::Invalid("上传已取消".into()));
             }
             let n = file.read(&mut chunk).await.map_err(AppError::Io)?;
@@ -378,9 +374,8 @@ impl Drive for GoogleDrive {
             } else {
                 format!("bytes {uploaded}-{end}/*")
             };
-            let mut response = self
-                .http
-                .put(&session_url)
+            let mut response = self.net.client()
+                    .put(&session_url)
                 .header("Content-Range", range.clone())
                 .body(chunk[..n].to_vec())
                 .send()
@@ -389,9 +384,8 @@ impl Drive for GoogleDrive {
             let status = response.status();
             if status.as_u16() >= 500 || status.as_u16() == 429 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                response = self
-                    .http
-                    .put(&session_url)
+                response = self.net.client()
+                            .put(&session_url)
                     .header("Content-Range", range)
                     .body(chunk[..n].to_vec())
                     .send()
@@ -418,9 +412,8 @@ impl Drive for GoogleDrive {
             return Ok(());
         }
         // 文件被并发截断成 0 字节之类：会话没收尾，补一个空收尾
-        let response = self
-            .http
-            .put(&session_url)
+        let response = self.net.client()
+                        .put(&session_url)
             .header("Content-Range", format!("bytes */{size}"))
             .body(Vec::new())
             .send()
@@ -441,7 +434,7 @@ impl Drive for GoogleDrive {
         }
         let value = self
             .api("创建分享", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{DRIVE_API}/files/{fid}/permissions?fields=id"))
                     .bearer_auth(token)
                     .json(&json!({ "role": "reader", "type": "anyone" }))
@@ -451,7 +444,7 @@ impl Drive for GoogleDrive {
         let _ = value;
         let info = self
             .api("读取文件信息", |token| {
-                self.http
+                self.net.client()
                     .get(format!("{DRIVE_API}/files/{fid}?fields=id,mimeType"))
                     .bearer_auth(token)
                     .send()
@@ -469,7 +462,7 @@ impl Drive for GoogleDrive {
         for fid in fids {
             let current = self
                 .api("读取文件信息", |token| {
-                    self.http
+                    self.net.client()
                         .get(format!("{DRIVE_API}/files/{fid}?fields=parents"))
                         .bearer_auth(token)
                         .send()
@@ -484,7 +477,7 @@ impl Drive for GoogleDrive {
                 .unwrap_or_default();
             let remove = if parents.is_empty() { String::new() } else { format!("&removeParents={parents}") };
             self.api("移动", |token| {
-                self.http
+                self.net.client()
                     .patch(format!("{DRIVE_API}/files/{fid}?addParents={target_fid}{remove}&fields=id"))
                     .bearer_auth(token)
                     .json(&json!({}))
@@ -498,7 +491,7 @@ impl Drive for GoogleDrive {
     async fn copy_files(&self, fids: &[String], target_fid: &str) -> Result<()> {
         for fid in fids {
             self.api("复制", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{DRIVE_API}/files/{fid}/copy?fields=id"))
                     .bearer_auth(token)
                     .json(&json!({ "parents": [target_fid] }))
@@ -521,7 +514,7 @@ impl Drive for GoogleDrive {
             if !page_token.is_empty() {
                 url.push_str(&format!("&pageToken={page_token}"));
             }
-            let value = self.api("读取回收站", |token| self.http.get(&url).bearer_auth(token).send()).await?;
+            let value = self.api("读取回收站", |token| self.net.client().get(&url).bearer_auth(token).send()).await?;
             if let Some(files) = value.get("files").and_then(Value::as_array) {
                 for file in files {
                     let Some(mut entry) = Self::file_to_entry(file) else { continue };
@@ -540,7 +533,7 @@ impl Drive for GoogleDrive {
     async fn restore(&self, fids: &[String]) -> Result<()> {
         for fid in fids {
             self.api("恢复", |token| {
-                self.http
+                self.net.client()
                     .patch(format!("{DRIVE_API}/files/{fid}?fields=id"))
                     .bearer_auth(token)
                     .json(&json!({ "trashed": false }))

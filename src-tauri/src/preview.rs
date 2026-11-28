@@ -65,8 +65,15 @@ impl Preview {
                 .timeout(Duration::from_secs(120))
                 .redirect(crate::drive::redirect_policy())
         };
-        // 网盘给的地址只连公网；用户自己填的 WebDAV 允许是局域网 NAS，单独一个不过滤的
-        let http = builder().dns_resolver(std::sync::Arc::new(crate::drive::PublicDnsResolver)).build()?;
+        // 网盘给的地址只连公网；用户自己填的 WebDAV 允许是局域网 NAS，单独一个不过滤的。
+        // 国际网盘的 CDN 域名（如 Dropbox 的 dl.dropboxusercontent.com）常被墙：
+        // 有代理时走代理（代理负责解析，不挂公网 DNS 过滤器——否则代理的
+        // 127.0.0.1 会被当成内网地址拒绝），无代理时保持公网过滤直连
+        let http = if crate::net_proxy::detect().is_some() {
+            crate::net_proxy::apply(builder()).build()?
+        } else {
+            builder().dns_resolver(std::sync::Arc::new(crate::drive::PublicDnsResolver)).build()?
+        };
         let lan_http = builder().build()?;
         Ok(Self { http, lan_http, links: Mutex::default() })
     }

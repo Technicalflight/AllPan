@@ -122,8 +122,12 @@ pub async fn qr_poll(
 
 /// OAuth 登录第一步：打开系统浏览器的授权页，并启动本地回环回调服务
 #[tauri::command]
-pub async fn oauth_start(kind: DriveKind) -> Result<serde_json::Value> {
-    logged("oauth_start", oauth_login::start(kind).await)
+pub async fn oauth_start(
+    kind: DriveKind,
+    // BaiduOpen 等需要用户自有应用凭据的网盘：随授权页一起带上
+    extra: Option<Credentials>,
+) -> Result<serde_json::Value> {
+    logged("oauth_start", oauth_login::start(kind, extra.as_ref()).await)
 }
 
 /// OAuth 登录轮询：用户在浏览器完成授权后拿到凭据并直接添加账号

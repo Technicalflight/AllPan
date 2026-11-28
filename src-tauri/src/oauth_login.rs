@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::drive::DriveKind;
+use crate::secrets::Credentials;
 use crate::error::{AppError, Result};
 
 /// rclone 公共 OneDrive 应用（授权域不限租户，个人/企业/OneDrive 均可登录）
@@ -54,9 +55,16 @@ const ONEDRIVE_SCOPE: &str = "offline_access Files.Read Files.ReadWrite Files.Re
 const GOOGLE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 /// token_access_type=offline 才会返回 refresh token
 const DROPBOX_EXTRA: &str = "&token_access_type=offline";
+/// 百度网盘开放平台（用户自有应用；回调域注册为 http://localhost:53682/）
+const BAIDU_AUTHORIZE: &str = "https://openapi.baidu.com/oauth/2.0/authorize";
+const BAIDU_TOKEN: &str = "https://openapi.baidu.com/oauth/2.0/token";
 
 /// 一次 OAuth 会话的结果；start 时置 None，回调完成后写入（凭据键值表的 JSON）
 type SessionResult = std::result::Result<Value, String>;
+
+/// 发起授权时随 extra 传入的应用凭据（BaiduOpen 需要用户自有 app_key/secret），
+/// 交换令牌时取回使用；其余 kind 为空表
+static PENDING_EXTRA: Mutex<BTreeMap<String, Credentials>> = Mutex::new(BTreeMap::new());
 
 /// kind → (代数, 结果)。重新发起登录时代数 +1，
 /// 旧回调回来时对不上代数就丢弃，避免覆盖新一轮会话
@@ -64,14 +72,38 @@ static SESSIONS: Mutex<BTreeMap<&'static str, (u64, Option<SessionResult>)>> = M
 
 fn provider(kind: DriveKind) -> Result<(&'static str, &'static str)> {
     match kind {
-        DriveKind::Onedrive | DriveKind::Gdrive | DriveKind::Dropbox | DriveKind::Box => Ok(match kind {
+        DriveKind::Onedrive
+        | DriveKind::Gdrive
+        | DriveKind::Dropbox
+        | DriveKind::Box
+        | DriveKind::BaiduOpen => Ok(match kind {
             DriveKind::Onedrive => ("onedrive", "Microsoft 账号"),
             DriveKind::Gdrive => ("gdrive", "Google 账号"),
             DriveKind::Dropbox => ("dropbox", "Dropbox 账号"),
-            _ => ("box", "Box 账号"),
+            DriveKind::Box => ("box", "Box 账号"),
+            // 百度开放平台用用户自己在 pan.baidu.com/union 注册的应用凭据
+            _ => ("baiduopen", "百度网盘（开放平台）"),
         }),
         _ => Err(AppError::Unsupported("该网盘的 OAuth 登录")),
     }
+}
+
+/// BaiduOpen 的 client 凭据来自用户注册的应用（开始授权时随 extra 传入），
+/// 不走内置公共凭据；其余 kind 照旧用内置的
+fn client_with(kind: DriveKind, extra: Option<&Credentials>) -> (String, String) {
+    let (default_id, default_secret) = client(kind);
+    if kind != DriveKind::BaiduOpen {
+        return (default_id.to_owned(), default_secret.to_owned());
+    }
+    let Some(extra) = extra else {
+        return (default_id.to_owned(), default_secret.to_owned());
+    };
+    let id = extra.get("appKey").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let secret = extra.get("appSecret").map(|s| s.trim()).filter(|s| !s.is_empty());
+    (
+        id.unwrap_or(default_id).to_owned(),
+        secret.unwrap_or(default_secret).to_owned(),
+    )
 }
 
 fn client(kind: DriveKind) -> (&'static str, &'static str) {
@@ -88,6 +120,7 @@ fn token_url(kind: DriveKind) -> &'static str {
         DriveKind::Gdrive => GOOGLE_TOKEN,
         DriveKind::Dropbox => DROPBOX_TOKEN,
         DriveKind::Box => BOX_TOKEN,
+        DriveKind::BaiduOpen => BAIDU_TOKEN,
         _ => ONEDRIVE_TOKEN,
     }
 }
@@ -100,16 +133,9 @@ fn redirect_uri(kind: DriveKind) -> &'static str {
     }
 }
 
-fn redirect_uri_encoded(kind: DriveKind) -> &'static str {
-    match kind {
-        DriveKind::Dropbox => REDIRECT_URI_LOCALHOST_ENCODED,
-        _ => REDIRECT_URI_ENCODED,
-    }
-}
-
 /// 授权页地址；state 用于回调时校验是不是我们发起的授权
-fn authorize_url(kind: DriveKind, state: &str) -> String {
-    let (client_id, _) = client(kind);
+fn authorize_url(kind: DriveKind, state: &str, extra: Option<&Credentials>) -> String {
+    let (client_id, _) = client_with(kind, extra);
     match kind {
         DriveKind::Gdrive => format!(
             "{GOOGLE_AUTHORIZE}?client_id={client_id}&redirect_uri={REDIRECT_URI_ENCODED}&response_type=code\
@@ -118,6 +144,12 @@ fn authorize_url(kind: DriveKind, state: &str) -> String {
         DriveKind::Dropbox => format!(
             "{DROPBOX_AUTHORIZE}?client_id={client_id}&redirect_uri={REDIRECT_URI_LOCALHOST_ENCODED}&response_type=code\
              {DROPBOX_EXTRA}&state={state}"
+        ),
+        DriveKind::Box => format!(
+            "{BOX_AUTHORIZE}?client_id={client_id}&redirect_uri={REDIRECT_URI_ENCODED}&response_type=code&state={state}"
+        ),
+        DriveKind::BaiduOpen => format!(
+            "{BAIDU_AUTHORIZE}?client_id={client_id}&redirect_uri={REDIRECT_URI_ENCODED}&response_type=code             &scope=basic,netdisk&display=page&state={state}"
         ),
         _ => format!(
             "{ONEDRIVE_AUTHORIZE}?client_id={client_id}&redirect_uri={REDIRECT_URI_ENCODED}&response_type=code\
@@ -134,7 +166,7 @@ fn random_nonce() -> String {
 
 /// 发起 OAuth 登录：启动回环回调服务并打开系统浏览器。
 /// 前端随后轮询 poll 直到拿到凭据或超时。
-pub async fn start(kind: DriveKind) -> Result<Value> {
+pub async fn start(kind: DriveKind, extra: Option<&Credentials>) -> Result<Value> {
     provider(kind)?;
     let (_, name) = provider(kind)?;
     // 端口是 OAuth 应用注册死的；被占用说明另一个登录正在进行或端口被别的程序占了
@@ -147,7 +179,12 @@ pub async fn start(kind: DriveKind) -> Result<Value> {
         })?;
 
     let state = random_nonce();
-    let url = authorize_url(kind, &state);
+    let url = authorize_url(kind, &state, extra);
+    // BaiduOpen 的应用凭据要随 extra 一路带到令牌交换
+    PENDING_EXTRA.lock().expect("pending extra lock").insert(
+        provider(kind)?.0.to_owned(),
+        extra.cloned().unwrap_or_default(),
+    );
     // 代数推进：旧回调的结果作废
     let generation = {
         let mut sessions = SESSIONS.lock().expect("oauth sessions lock");
@@ -162,8 +199,13 @@ pub async fn start(kind: DriveKind) -> Result<Value> {
     tauri_plugin_opener::open_url(&url, None::<&str>)
         .map_err(|e| AppError::Api(format!("无法打开浏览器完成授权（{e}）")))?;
 
+    let task_extra = PENDING_EXTRA
+        .lock()
+        .expect("pending extra lock")
+        .get(provider(kind)?.0)
+        .cloned();
     let task_kind = kind;
-    tauri::async_runtime::spawn(wait_callback(task_kind, generation, listener, state));
+    tauri::async_runtime::spawn(wait_callback(task_kind, generation, task_extra, listener, state));
     Ok(json!({ "provider": provider(kind)?.0, "name": name }))
 }
 
@@ -195,8 +237,14 @@ pub enum Outcome {
 }
 
 /// 回调服务主体：等浏览器跳回 → 解析 code → 换令牌 → 写回会话
-async fn wait_callback(kind: DriveKind, generation: u64, listener: tokio::net::TcpListener, state: String) {
-    let result = match tokio::time::timeout(WAIT_TIMEOUT, accept_callback(kind, listener, &state)).await {
+async fn wait_callback(
+    kind: DriveKind,
+    generation: u64,
+    extra: Option<Credentials>,
+    listener: tokio::net::TcpListener,
+    state: String,
+) {
+    let result = match tokio::time::timeout(WAIT_TIMEOUT, accept_callback(kind, listener, &state, extra.as_ref())).await {
         Ok(inner) => inner,
         Err(_) => Err("授权超时：请在 5 分钟内完成浏览器登录，或重新发起登录".to_owned()),
     };
@@ -231,7 +279,12 @@ struct TokenSet {
 }
 
 /// 接一次回调连接：读请求行拿 code，回一段提示页
-async fn accept_callback(kind: DriveKind, listener: tokio::net::TcpListener, state: &str) -> std::result::Result<TokenSet, String> {
+async fn accept_callback(
+    kind: DriveKind,
+    listener: tokio::net::TcpListener,
+    state: &str,
+    extra: Option<&Credentials>,
+) -> std::result::Result<TokenSet, String> {
     let (mut stream, _) = listener.accept().await.map_err(|e| format!("回调服务接收连接失败（{e}）"))?;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buffer = Vec::new();
@@ -289,18 +342,24 @@ async fn accept_callback(kind: DriveKind, listener: tokio::net::TcpListener, sta
     if returned_state != state {
         return Err("回调状态校验失败（state 不匹配），请重新发起登录".to_owned());
     }
-    exchange_code(kind, &code).await
+    exchange_code(kind, &code, extra).await
 }
 
 /// code 换令牌；两家都是标准 form 表单 + JSON 响应
-async fn exchange_code(kind: DriveKind, code: &str) -> std::result::Result<TokenSet, String> {
-    let (client_id, client_secret) = client(kind);
-    let http = reqwest::Client::new();
+async fn exchange_code(
+    kind: DriveKind,
+    code: &str,
+    extra: Option<&Credentials>,
+) -> std::result::Result<TokenSet, String> {
+    let (client_id, client_secret) = client_with(kind, extra);
+    // 切换客户端：每次换令牌实时探测代理状态（开关即改即生效）
+    let switch = crate::net_proxy::SwitchingClient::new().expect("HTTP 客户端构建不会失败");
+    let http = switch.client();
     let response = http
         .post(token_url(kind))
         .form(&[
-            ("client_id", client_id),
-            ("client_secret", client_secret),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
             ("code", code),
             ("grant_type", "authorization_code"),
             ("redirect_uri", redirect_uri(kind)),
@@ -308,7 +367,24 @@ async fn exchange_code(kind: DriveKind, code: &str) -> std::result::Result<Token
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("换取令牌失败（{e}）"))?;
+        .map_err(|e| {
+            // 打全错误源链：连接被拒/代理失败/超时的区分全在最底层 cause 里
+            crate::net_proxy::hint_when_missing();
+            let mut cause = std::error::Error::source(&e);
+            while let Some(link) = cause {
+                eprintln!("[allpan]   ↳ caused by: {link}");
+                cause = link.source();
+            }
+            // UI 直接显示的指引：按当前代理状态给出对应动作
+            let guidance = match crate::net_proxy::detect() {
+                Some(url) => format!(
+                    "已经由代理 {url} 访问仍失败：请检查代理节点是否可用（可切换节点后重试）"
+                ),
+                None => "此网盘在国内网络下需要代理访问：请开启代理工具的「系统代理」或 TUN 模式，                         或设置环境变量 HTTPS_PROXY 后重试"
+                    .to_owned(),
+            };
+            format!("换取令牌失败（{e}）——{guidance}")
+        })?;
     let status = response.status();
     let value: Value = response.json().await.map_err(|e| {
         format!("换取令牌的响应无法解析（HTTP {}，{e}）", status.as_u16())
@@ -341,7 +417,7 @@ mod tests {
     #[test]
     fn authorize_urls_carry_required_params() {
         for kind in [DriveKind::Onedrive, DriveKind::Gdrive] {
-            let url = authorize_url(kind, "abc123");
+            let url = authorize_url(kind, "abc123", None);
             assert!(url.contains("redirect_uri=http%3A"), "redirect 需要编码？实际：{url}");
         }
     }

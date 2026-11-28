@@ -5,6 +5,7 @@ mod commands;
 mod drive;
 mod error;
 mod hub;
+mod net_proxy;
 mod oauth_login;
 mod preview;
 mod secrets;

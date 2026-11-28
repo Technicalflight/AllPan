@@ -73,6 +73,8 @@ impl DriveManager {
             Err(e) => return Err(e.into()),
         };
         // 请求卡住时报超时，而不是让前端一直停在加载状态
+        // 共享客户端永远直连：国内网盘/OneDrive 不依赖代理，Clash 开关不影响它们；
+        // 国际网盘驱动内部用自己的跟随代理客户端（net_proxy::SwitchingClient）
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))

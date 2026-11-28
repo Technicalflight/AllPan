@@ -274,8 +274,13 @@ impl TransferManager {
                 .read_timeout(Duration::from_secs(60))
                 .redirect(crate::drive::redirect_policy())
         };
-        // 网盘给的地址只连公网；用户自己填的 WebDAV 允许是局域网 NAS，单独一个不过滤的
-        let http = builder().dns_resolver(Arc::new(crate::drive::PublicDnsResolver)).build()?;
+        // 同 preview：有代理时走代理（不挂公网 DNS 过滤器），无代理保持公网过滤直连；
+        // WebDAV 局域网地址始终走不过滤的 lan_http
+        let http = if crate::net_proxy::detect().is_some() {
+            crate::net_proxy::apply(builder()).build()?
+        } else {
+            builder().dns_resolver(Arc::new(crate::drive::PublicDnsResolver)).build()?
+        };
         let lan_http = builder().build()?;
         let file = data_dir.join("transfers.json");
         let entries = load(&file);

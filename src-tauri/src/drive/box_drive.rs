@@ -35,7 +35,7 @@ const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 const TOKEN_MARGIN: Duration = Duration::from_secs(300);
 
 pub struct BoxDrive {
-    http: reqwest::Client,
+    net: crate::net_proxy::SwitchingClient,
     account_id: String,
     credentials: Credentials,
     client_id: String,
@@ -48,14 +48,14 @@ pub struct BoxDrive {
 }
 
 impl BoxDrive {
-    pub async fn login(http: reqwest::Client, account_id: String, credentials: &Credentials) -> Result<Self> {
+    pub async fn login(_http: reqwest::Client, account_id: String, credentials: &Credentials) -> Result<Self> {
         let refresh = credentials
             .get("refreshToken")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::Auth("缺少 Box 的刷新令牌，请重新登录".into()))?;
         let drive = Self {
-            http,
+            net: crate::net_proxy::SwitchingClient::new()?, 
             account_id,
             credentials: credentials.clone(),
             client_id: credentials
@@ -103,9 +103,8 @@ impl BoxDrive {
             }
         }
         let refresh = self.refresh_token.lock().expect("rt lock").clone();
-        let response = self
-            .http
-            .post(OAUTH_TOKEN)
+        let response = self.net.client()
+                        .post(OAUTH_TOKEN)
             .form(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh.as_str()),
@@ -115,7 +114,7 @@ impl BoxDrive {
             .send()
             .await?;
         let status = response.status();
-        let value: Value = serde_json::from_slice(&response.bytes().await?).map_err(|e| {
+        let value: Value = serde_json::from_slice(&response.bytes().await?.to_vec()).map_err(|e| {
             AppError::Auth(format!("Box 刷新登录态失败：响应无法解析（HTTP {}，{e}）", status.as_u16()))
         })?;
         let access = value
@@ -201,9 +200,8 @@ impl BoxDrive {
     async fn patch_item(&self, fid: &str, body: Value, step: &str) -> Result<Value> {
         let files = {
             let token = self.ensure_access().await?;
-            let response = self
-                .http
-                .put(format!("{API}/files/{fid}"))
+            let response = self.net.client()
+                    .put(format!("{API}/files/{fid}"))
                 .bearer_auth(token)
                 .json(&body)
                 .send()
@@ -219,7 +217,7 @@ impl BoxDrive {
             return Ok(value);
         }
         self.api(step, |token| {
-            self.http
+            self.net.client()
                 .put(format!("{API}/folders/{fid}"))
                 .bearer_auth(token)
                 .json(&body)
@@ -234,7 +232,7 @@ impl Drive for BoxDrive {
     async fn quota(&self) -> Result<Quota> {
         let value = self
             .api("读取容量", |token| {
-                self.http.get(format!("{API}/users/me?fields=space_used,space_total")).bearer_auth(token).send()
+                self.net.client().get(format!("{API}/users/me?fields=space_used,space_total")).bearer_auth(token).send()
             })
             .await?;
         Ok(Quota {
@@ -251,7 +249,7 @@ impl Drive for BoxDrive {
         loop {
             let value = self
                 .api("读取列表", |token| {
-                    self.http
+                    self.net.client()
                         .get(format!("{API}/folders/{fid}/items"))
                         .query(&[
                             ("fields", &"type,id,name,size,modified_at"),
@@ -279,7 +277,7 @@ impl Drive for BoxDrive {
     async fn create_folder(&self, parent_fid: &str, name: &str) -> Result<DriveFile> {
         let value = self
             .api("新建文件夹", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{API}/folders"))
                     .bearer_auth(token)
                     .json(&json!({ "name": name, "parent": { "id": parent_fid } }))
@@ -299,9 +297,8 @@ impl Drive for BoxDrive {
         for fid in fids {
             let token = self.ensure_access().await?;
             let files = {
-                let response = self
-                    .http
-                    .delete(format!("{API}/files/{fid}"))
+                let response = self.net.client()
+                            .delete(format!("{API}/files/{fid}"))
                     .bearer_auth(token)
                     .send()
                     .await?;
@@ -320,9 +317,8 @@ impl Drive for BoxDrive {
                 None => {
                     // files 端点 404 → 是文件夹
                     let token = self.ensure_access().await?;
-                    let response = self
-                        .http
-                        .delete(format!("{API}/folders/{fid}"))
+                    let response = self.net.client()
+                                    .delete(format!("{API}/folders/{fid}"))
                         .bearer_auth(token)
                         .send()
                         .await?;
@@ -342,7 +338,7 @@ impl Drive for BoxDrive {
         for fid in fids {
             let token = self.ensure_access().await?;
             // files 回收站彻底删除；失败（多半是文件夹）则试 folders 的 trash 端点
-            let _ = self.http.delete(format!("{API}/files/{fid}/trash")).bearer_auth(token).send().await;
+            let _ = self.net.client().delete(format!("{API}/files/{fid}/trash")).bearer_auth(token).send().await;
         }
         Ok(())
     }
@@ -352,16 +348,15 @@ impl Drive for BoxDrive {
         let token = self.ensure_access().await?;
         let value = self
             .api("读取文件信息", |token| {
-                self.http
+                self.net.client()
                     .get(format!("{API}/files/{fid}?fields=size,name"))
                     .bearer_auth(token)
                     .send()
             })
             .await?;
         let size = value.get("size").and_then(Value::as_u64);
-        let response = self
-            .http
-            .get(format!("{API}/files/{fid}/content"))
+        let response = self.net.client()
+                        .get(format!("{API}/files/{fid}/content"))
             .bearer_auth(token)
             .send()
             .await?;
@@ -388,9 +383,8 @@ impl Drive for BoxDrive {
             let form = reqwest::multipart::Form::new()
                 .text("attributes", attributes.to_string())
                 .part("file", reqwest::multipart::Part::bytes(Vec::new()).file_name(name.to_owned()));
-            let response = self
-                .http
-                .post(format!("{UPLOAD}/files/content"))
+            let response = self.net.client()
+                    .post(format!("{UPLOAD}/files/content"))
                 .bearer_auth(token)
                 .multipart(form)
                 .send()
@@ -402,7 +396,7 @@ impl Drive for BoxDrive {
         // 大文件走会话：create → 分片 PUT（带分片 SHA1）→ commit（带整文件 SHA1 摘要头）
         let value = self
             .api("发起上传", |token| {
-                self.http
+                self.net.client()
                     .post(format!("{UPLOAD}/files/upload_sessions"))
                     .bearer_auth(token)
                     .json(&json!({ "file_size": size, "file_name": name, "parent": { "id": parent_fid } }))
@@ -435,9 +429,8 @@ impl Drive for BoxDrive {
         loop {
             if ctx.cancel.is_cancelled() {
                 let token = self.ensure_access().await?;
-                let _ = self
-                    .http
-                    .delete(format!("{UPLOAD}/files/upload_sessions/{session_id}"))
+                let _ = self.net.client()
+                            .delete(format!("{UPLOAD}/files/upload_sessions/{session_id}"))
                     .bearer_auth(token)
                     .send()
                     .await;
@@ -449,9 +442,8 @@ impl Drive for BoxDrive {
             }
             let part_sha = Sha1::digest(&buf[..n]);
             let token = self.ensure_access().await?;
-            let mut response = self
-                .http
-                .put(&part_upload_url)
+            let mut response = self.net.client()
+                    .put(&part_upload_url)
                 .bearer_auth(token)
                 .header("Content-Range", format!("bytes {}-{}/{}", uploaded, uploaded + n as u64 - 1, size))
                 .header("Digest", format!("SHA1={}", base64::engine::general_purpose::STANDARD.encode(part_sha)))
@@ -463,9 +455,8 @@ impl Drive for BoxDrive {
             if status.as_u16() == 429 || status.as_u16() >= 500 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let token = self.ensure_access().await?;
-                response = self
-                    .http
-                    .put(&part_upload_url)
+                response = self.net.client()
+                            .put(&part_upload_url)
                     .bearer_auth(token)
                     .header("Content-Range", format!("bytes {}-{}/{}", uploaded, uploaded + n as u64 - 1, size))
                     .header("Digest", format!("SHA1={}", base64::engine::general_purpose::STANDARD.encode(part_sha)))
@@ -491,9 +482,8 @@ impl Drive for BoxDrive {
         // commit：整文件 SHA1 放摘要头；attributes 里的 name 以会话创建时为准
         let digest = base64::engine::general_purpose::STANDARD.encode(whole.finalize());
         let token = self.ensure_access().await?;
-        let response = self
-            .http
-            .post(&commit_url)
+        let response = self.net.client()
+                        .post(&commit_url)
             .bearer_auth(token)
             .header("Digest", format!("SHA1={digest}"))
             .json(&json!({ "parts": parts, "attributes": { "name": name } }))
@@ -516,7 +506,7 @@ impl Drive for BoxDrive {
         }
         let item_type = self
             .api("读取文件信息", |token| {
-                self.http
+                self.net.client()
                     .get(format!("{API}/files/{fid}?fields=type,id,name"))
                     .bearer_auth(token)
                     .send()
@@ -526,7 +516,7 @@ impl Drive for BoxDrive {
             .unwrap_or_else(|_| "file".to_owned());
         let value = self
             .api("创建分享", |token| {
-                self.http
+                self.net.client()
                     .put(format!("{API}/{item_type}s/{fid}"))
                     .bearer_auth(token)
                     .json(&json!({ "shared_link": { "access": "open" } }))
@@ -553,9 +543,8 @@ impl Drive for BoxDrive {
         for fid in fids {
             let files = {
                 let token = self.ensure_access().await?;
-                let response = self
-                    .http
-                    .post(format!("{API}/files/{fid}/copy"))
+                let response = self.net.client()
+                            .post(format!("{API}/files/{fid}/copy"))
                     .bearer_auth(token)
                     .json(&json!({ "parent": { "id": target_fid } }))
                     .send()
@@ -569,7 +558,7 @@ impl Drive for BoxDrive {
             };
             if files.is_none() {
                 self.api("复制", |token| {
-                    self.http
+                    self.net.client()
                         .post(format!("{API}/folders/{fid}/copy"))
                         .bearer_auth(token)
                         .json(&json!({ "parent": { "id": target_fid } }))
@@ -600,7 +589,7 @@ impl Drive for BoxDrive {
     async fn search(&self, keyword: &str) -> Result<Vec<DriveFile>> {
         let value = self
             .api("搜索", |token| {
-                self.http
+                self.net.client()
                     .get(format!("{API}/search"))
                     .query(&[
                         ("query", &keyword),

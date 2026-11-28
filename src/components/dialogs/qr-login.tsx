@@ -29,6 +29,7 @@ const SCANNING_HINTS: Record<DriveKind, string> = {
   gdrive: "",
   dropbox: "",
   box: "",
+  baiduopen: "",
   webdav: "",
   local: "",
 };

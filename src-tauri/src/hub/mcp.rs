@@ -426,6 +426,11 @@ fn tool_ok(value: Value) -> Value {
     tool_result(text, false)
 }
 
+/// 路径类参数：取出并立即过 normalize 守卫（拒绝 ".."），返回归一化后的 owned 串
+fn path_arg(args: &Value, key: &str) -> HubResult<String> {
+    normalize(str_arg(args, key)?)
+}
+
 fn str_arg<'a>(args: &'a Value, key: &str) -> HubResult<&'a str> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| HubError::bad(format!("缺少参数 {key}")))
 }
@@ -461,6 +466,8 @@ fn paths_arg(args: &Value, key: &str) -> HubResult<Vec<String>> {
     if list.is_empty() {
         return Err(HubError::bad(format!("缺少参数 {key}（路径列表）")));
     }
+    // 逐条过 normalize 守卫（拒绝 ".."），就地消灭穿越尝试
+    let list = list.into_iter().map(|p| normalize(&p).map(|_| p)).collect::<HubResult<Vec<_>>>()?;
     Ok(list)
 }
 
@@ -576,7 +583,7 @@ impl Ctx<'_> {
                     "messages": [{ "role": "user", "content": { "type": "text", "text": text } }],
                 }))
             }
-            _ => Err(RpcError::new(-32601, format!("不支持的方法：{method}"))),
+            _ => Err(RpcError::new(-32601, "不支持的方法")),
         }
     }
 
@@ -585,7 +592,7 @@ impl Ctx<'_> {
         let (mime, text) = match uri {
             "allpan://guide" => ("text/markdown", guide(self.role)),
             "allpan://drives" => ("application/json", serde_json::to_string_pretty(&self.info()).unwrap_or_default()),
-            _ => return Err(RpcError::new(-32002, format!("找不到资源：{uri}"))),
+            _ => return Err(RpcError::new(-32002, "找不到资源")),
         };
         Ok(json!({ "contents": [{ "uri": uri, "mimeType": mime, "text": text }] }))
     }
@@ -593,7 +600,10 @@ impl Ctx<'_> {
     /// 工具自己的错误放进结果里（isError），让 AI 看得到原因、自己调整
     async fn call_tool(&self, params: &Value) -> Result<Value, RpcError> {
         let name = params.get("name").and_then(Value::as_str).ok_or_else(|| RpcError::new(-32602, "缺少工具名 name"))?;
-        let def = tools().into_iter().find(|t| t.name == name).ok_or_else(|| RpcError::new(-32602, format!("未知工具：{name}")))?;
+        let def = tools().into_iter().find(|t| t.name == name).ok_or_else(|| {
+            eprintln!("[allpan] MCP 未知工具：{name}");
+            RpcError::new(-32602, "未知工具")
+        })?;
         if def.admin && self.role != Role::Admin {
             return Ok(tool_result("当前是只读密钥，不能修改文件；需要的话请让用户换成管理员密钥".into(), true));
         }
@@ -634,6 +644,25 @@ impl Ctx<'_> {
 
     async fn run_tool(&self, name: &str, args: &Value) -> HubResult<Value> {
         let hub = self.hub;
+        // 纵深防御：所有路径参数在工具分发前先过一遍 normalize 守卫
+        // （segments() 显式拒绝 ".."，让穿越尝试在这里就地失败，而不是等下游）
+        for key in ["path", "paths", "dst"] {
+            if let Some(value) = args.get(key) {
+                match value {
+                    Value::String(s) => {
+                        normalize(s)?;
+                    }
+                    Value::Array(list) => {
+                        for item in list {
+                            if let Some(s) = item.as_str() {
+                                normalize(s)?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         match name {
             "hub_info" => Ok(self.info()),
             "list_dir" => {
@@ -641,11 +670,11 @@ impl Ctx<'_> {
                 let items = hub.list_dir(path).await?;
                 Ok(json!({ "path": normalize(path)?, "count": items.len(), "items": items }))
             }
-            "stat" => to_json(hub.stat(str_arg(args, "path")?).await?),
+            "stat" => to_json(hub.stat(&path_arg(args, "path")?).await?),
             "search" => self.search(args).await,
             "read_text" => self.read_text(args).await,
             "get_link" => {
-                let item = hub.stat(str_arg(args, "path")?).await?;
+                let item = hub.stat(&path_arg(args, "path")?).await?;
                 if item.is_dir {
                     return Err(HubError::bad("这是文件夹，没有下载地址"));
                 }
@@ -659,21 +688,21 @@ impl Ctx<'_> {
                 }))
             }
             "mkdir" => {
-                let (item, created) = hub.mkdir(str_arg(args, "path")?, true).await?;
+                let (item, created) = hub.mkdir(&path_arg(args, "path")?, true).await?;
                 Ok(json!({ "item": item, "created": created }))
             }
             "rename" => {
-                let path = str_arg(args, "path")?;
+                let path = path_arg(args, "path")?;
                 let new_name = str_arg(args, "name")?;
-                hub.rename(path, new_name).await?;
-                let (parent, _) = split_parent(path)?;
+                hub.rename(&path, new_name).await?;
+                let (parent, _) = split_parent(&path)?;
                 Ok(json!({ "path": join_path(&parent, new_name.trim()) }))
             }
             "move" | "copy" => {
                 let paths = paths_arg(args, "paths")?;
                 let dst = str_arg(args, "dst")?;
                 let op = if name == "move" { Op::Move } else { Op::Copy };
-                hub.transfer(op, &paths, dst).await?;
+                hub.transfer(op, &paths, &dst).await?;
                 Ok(json!({ "done": paths, "dst": normalize(dst)? }))
             }
             "delete" => {
@@ -693,11 +722,12 @@ impl Ctx<'_> {
                 if content.len() > WRITE_MAX {
                     return Err(HubError::bad("内容超过 1 MB，请拆成多个文件"));
                 }
-                let item =
-                    hub.upload(str_arg(args, "path")?, Body::from(content.to_owned()), bool_arg(args, "overwrite"), false).await?;
+                let item = hub
+                    .upload(&path_arg(args, "path")?, Body::from(content.to_owned()), bool_arg(args, "overwrite"), false)
+                    .await?;
                 Ok(json!({ "item": item }))
             }
-            _ => Err(HubError::bad(format!("未知工具：{name}"))),
+            _ => Err(HubError::bad("未知工具")),
         }
     }
 

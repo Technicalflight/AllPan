@@ -19,6 +19,8 @@ export interface DriveKindMeta {
   rootFid: string | null;
   defaultTotal: number;
   fields: CredentialField[];
+  /** 授权/接口在国内网络下需要代理才能访问（Google/Dropbox/Box） */
+  needsProxy?: boolean;
 }
 
 // 凭据字段参照 fundrive 各驱动 login() 所需参数
@@ -193,6 +195,7 @@ export const DRIVE_KINDS: Record<DriveKind, DriveKindMeta> = {
     label: "Google Drive",
     rootFid: "root",
     defaultTotal: 15 * GB,
+    needsProxy: true,
     fields: [
       {
         key: "refreshToken",
@@ -207,6 +210,7 @@ export const DRIVE_KINDS: Record<DriveKind, DriveKindMeta> = {
     label: "Dropbox",
     rootFid: "root",
     defaultTotal: 2 * GB,
+    needsProxy: true,
     fields: [
       {
         key: "refreshToken",
@@ -221,6 +225,7 @@ export const DRIVE_KINDS: Record<DriveKind, DriveKindMeta> = {
     label: "Box",
     rootFid: "0",
     defaultTotal: 10 * GB,
+    needsProxy: true,
     fields: [
       {
         key: "refreshToken",
@@ -228,6 +233,17 @@ export const DRIVE_KINDS: Record<DriveKind, DriveKindMeta> = {
         secret: true,
         help: "用「授权登录」即可（需系统代理可达 Box）；手动粘贴令牌适合高级用户",
       },
+    ],
+  },
+  baiduopen: {
+    kind: "baiduopen",
+    label: "百度网盘（开放平台）",
+    rootFid: "/",
+    defaultTotal: 2048 * GB,
+    fields: [
+      { key: "appKey", label: "应用 API Key", help: "pan.baidu.com/union 注册应用后获得；回调地址填 http://localhost:53682/" },
+      { key: "appSecret", label: "应用 Secret", secret: true },
+      { key: "refreshToken", label: "Refresh Token", secret: true, optional: true, help: "已授权过可直接粘贴刷新令牌" },
     ],
   },
   webdav: {

@@ -25,7 +25,7 @@ const QR_KINDS: ReadonlySet<DriveKind> = new Set(["alipan", "pan115", "baidu", "
 const SMS_KINDS: ReadonlySet<DriveKind> = new Set(["xunlei", "guangya", "pan123", "tianyi"]);
 
 /** 走浏览器 OAuth 授权登录的网盘 */
-const OAUTH_KINDS: ReadonlySet<DriveKind> = new Set(["onedrive", "gdrive", "dropbox", "box"]);
+const OAUTH_KINDS: ReadonlySet<DriveKind> = new Set(["onedrive", "gdrive", "dropbox", "box", "baiduopen"]);
 
 /** 本地磁盘后端不支持添加，不放进选择列表 */
 const PICKABLE_KINDS = DRIVE_KIND_LIST.filter((m) => m.kind !== "local");
@@ -33,7 +33,8 @@ const PICKABLE_KINDS = DRIVE_KIND_LIST.filter((m) => m.kind !== "local");
 /** 列表里的登录方式提示，帮用户提前知道要准备什么 */
 function loginHint(meta: DriveKindMeta): string {
   const ways: string[] = [];
-  if (OAUTH_KINDS.has(meta.kind)) ways.push("授权登录");
+  // 需要代理的网盘在列表里就标注出来，用户点进去之前心里有数
+  if (OAUTH_KINDS.has(meta.kind)) ways.push(meta.needsProxy ? "授权登录（需代理）" : "授权登录");
   if (QR_KINDS.has(meta.kind)) ways.push("扫码");
   if (SMS_KINDS.has(meta.kind)) ways.push("短信");
   if (meta.kind === "webdav") ways.push("自定义服务器");

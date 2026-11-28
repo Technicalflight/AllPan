@@ -193,7 +193,8 @@ export const api = {
   /** 115/百度/夸克的扫码登录 */
   qrStart: (kind: DriveKind) => call<WebQrSession>("qr_start", { kind }),
   /** OAuth 浏览器授权登录：先打开浏览器授权页，再轮询 oauth_poll 等回调 */
-  oauthStart: (kind: DriveKind) => call<unknown>("oauth_start", { kind }),
+  oauthStart: (kind: DriveKind, extra?: Record<string, string>) =>
+    call<unknown>("oauth_start", { kind, extra: extra ?? null }),
   oauthPoll: (kind: DriveKind, name: string) => call<QrPoll>("oauth_poll", { kind, name }),
   qrPoll: (kind: DriveKind, state: unknown, name: string) => call<QrPoll>("qr_poll", { kind, state, name }),
   /** 手机验证码登录；发码返回的会话在确认时原样传回 */

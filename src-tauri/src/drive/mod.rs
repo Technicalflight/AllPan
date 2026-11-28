@@ -3,6 +3,7 @@ pub mod alipan_qr;
 mod baidu;
 mod c139;
 mod box_drive;
+mod baidu_open;
 mod dropbox;
 mod google;
 mod guangya;
@@ -54,6 +55,8 @@ pub enum DriveKind {
     Onedrive,
     /// Dropbox（REST v2，浏览器 OAuth 授权登录）
     Dropbox,
+    /// 百度网盘开放平台（官方 xpan API，OAuth 授权 + 用户自有应用凭据）
+    BaiduOpen,
     /// Box（REST v2，浏览器 OAuth 授权登录）
     Box,
     /// Google Drive（浏览器 OAuth 授权登录）
@@ -79,6 +82,7 @@ impl DriveKind {
             Self::Tianyi => "tianyi",
             Self::Onedrive => "onedrive",
             Self::Dropbox => "dropbox",
+            Self::BaiduOpen => "baiduopen",
             Self::Box => "box",
             Self::Gdrive => "gdrive",
             Self::Webdav => "webdav",
@@ -102,6 +106,7 @@ impl DriveKind {
             Self::Tianyi => "天翼云盘",
             Self::Onedrive => "OneDrive",
             Self::Dropbox => "Dropbox",
+            Self::BaiduOpen => "百度网盘（开放平台）",
             Self::Box => "Box",
             Self::Gdrive => "Google Drive",
             Self::Webdav => "WebDAV",
@@ -126,6 +131,7 @@ impl DriveKind {
             Self::Tianyi => "-11",
             Self::Onedrive => "root",
             Self::Dropbox => "root",
+            Self::BaiduOpen => "/",
             Self::Box => "0",
             Self::Gdrive => "root",
             Self::Webdav => "/",
@@ -298,6 +304,9 @@ pub async fn connect(
         DriveKind::Tianyi => Ok(Arc::new(tianyi::Tianyi::login(http, &credentials).await?)),
         DriveKind::Onedrive => Ok(Arc::new(onedrive::OneDrive::login(http, account_id, &credentials).await?)),
         DriveKind::Dropbox => Ok(Arc::new(dropbox::Dropbox::login(http, account_id, &credentials).await?)),
+        DriveKind::BaiduOpen => {
+            Ok(Arc::new(baidu_open::BaiduOpen::login(http, account_id, &credentials).await?))
+        }
         DriveKind::Box => Ok(Arc::new(box_drive::BoxDrive::login(http, account_id, &credentials).await?)),
         DriveKind::Gdrive => Ok(Arc::new(google::GoogleDrive::login(http, account_id, &credentials).await?)),
         DriveKind::Webdav => Ok(Arc::new(webdav::WebDav::login(http, &credentials).await?)),
