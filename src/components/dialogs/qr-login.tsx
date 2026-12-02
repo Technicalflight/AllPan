@@ -3,7 +3,7 @@ import { Loader2, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { api, errorMessage, type QrPoll } from "@/lib/api";
-import { useAppStore } from "@/store/app-store";
+import { useAppActions } from "@/store/app-store";
 import type { DriveAccount, DriveKind } from "@/types/drive";
 
 const POLL_MS = 2000;
@@ -51,7 +51,7 @@ interface QrState {
 }
 
 export function QrLogin({ kind, name, onDone }: QrLoginProps) {
-  const { insertDrive } = useAppStore();
+  const { insertDrive } = useAppActions();
   const [attempt, setAttempt] = useState(0);
   const [session, setSession] = useState<QrState | null>(null);
   const [phase, setPhase] = useState<Phase>("loading");

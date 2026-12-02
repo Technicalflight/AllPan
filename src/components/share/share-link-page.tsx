@@ -25,7 +25,7 @@ import { api, errorMessage, type ParsedShare } from "@/lib/api";
 import { DRIVE_KINDS } from "@/lib/drive-kinds";
 import { formatSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { useAppStore } from "@/store/app-store";
+import { useAppState, useAppActions } from "@/store/app-store";
 import type { DriveAccount, DriveFile } from "@/types/drive";
 
 interface Crumb {
@@ -44,27 +44,39 @@ interface Opened {
 
 const NO_FILES: DriveFile[] = [];
 
-export function ShareLinkPage() {
+export function ShareLinkPage({ initialText }: { initialText?: string }) {
   const [opened, setOpened] = useState<Opened | null>(null);
   return opened ? (
     <ShareBrowser key={opened.session} opened={opened} onBack={() => setOpened(null)} />
   ) : (
-    <ShareForm onOpened={setOpened} />
+    <ShareForm onOpened={setOpened} initialText={initialText} />
   );
 }
 
-function ShareForm({ onOpened }: { onOpened: (opened: Opened) => void }) {
-  const { state } = useAppStore();
-  const [text, setText] = useState("");
+function ShareForm({ onOpened, initialText }: { onOpened: (opened: Opened) => void; initialText?: string }) {
+  const state = useAppState();
+  const [text, setText] = useState(initialText ?? "");
   const [parsed, setParsed] = useState<ParsedShare | null>(null);
   const [password, setPassword] = useState("");
   const [driveId, setDriveId] = useState("");
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // 输入防抖：停止输入 300ms 才解析，避免编辑文案时每个键一次 IPC 往返
+  const [debounced, setDebounced] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(text), 300);
+    return () => clearTimeout(timer);
+  }, [text]);
+
+  // 已在本页时又收到剪贴板识别事件：同步新文本（useState 初值只在挂载时生效）
+  useEffect(() => {
+    if (initialText) setText(initialText);
+  }, [initialText]);
+
   useEffect(() => {
     let cancelled = false;
-    const value = text.trim();
+    const value = debounced.trim();
     if (!value) {
       setParsed(null);
       return;
@@ -76,7 +88,7 @@ function ShareForm({ onOpened }: { onOpened: (opened: Opened) => void }) {
     return () => {
       cancelled = true;
     };
-  }, [text]);
+  }, [debounced]);
 
   // 识别出新的分享（或链接里的提取码变了）时自动填入；之后用户可以手动改
   const parsedKey = parsed ? `${parsed.kind}:${parsed.shareId}` : "";
@@ -229,7 +241,8 @@ function ShareForm({ onOpened }: { onOpened: (opened: Opened) => void }) {
 }
 
 function ShareBrowser({ opened, onBack }: { opened: Opened; onBack: () => void }) {
-  const { state, invalidateDrive, download } = useAppStore();
+  const state = useAppState();
+  const { invalidateDrive, download } = useAppActions();
   const [path, setPath] = useState<Crumb[]>([opened.root]);
   const [cache, setCache] = useState<Record<string, DriveFile[]>>({});
   const [error, setError] = useState<string | null>(null);

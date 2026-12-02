@@ -12,7 +12,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Checkbox } from "@/components/ui/checkbox";
-import { useAppStore } from "@/store/app-store";
+import { useAppState, useAppActions } from "@/store/app-store";
 import type { CloseAction } from "@/types/drive";
 
 /**
@@ -20,7 +20,8 @@ import type { CloseAction } from "@/types/drive";
  * 托盘菜单的「退出」由 Rust 端直接退出程序，不经过这里。
  */
 export function CloseGuard() {
-  const { state, updateSettings } = useAppStore();
+  const state = useAppState();
+  const { updateSettings } = useAppActions();
   const [open, setOpen] = useState(false);
   const [remember, setRemember] = useState(false);
   // 监听只注册一次，用 ref 读最新设置

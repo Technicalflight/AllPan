@@ -1,5 +1,11 @@
 // 前端状态。网盘、文件和传输任务都来自 Rust 端（lib/api）：目录内容按 driveId + fid 缓存，
 // 传输任务由后端调度，状态和进度通过事件推送过来。
+//
+// 状态拆三个 context 订阅粒度：
+// - useAppState()   网盘/目录树/设置——传输进度事件不会触发这部分消费者重渲染
+// - useTransfers()  传输任务列表——只有传输页、侧栏角标订阅
+// - useAppActions() 动作（引用永不变）——纯动作消费者（各登录对话框等）永不重渲染
+// 传输进度每秒推送多次，不拆的话每次事件会让整个应用级联重渲染。
 import {
   createContext,
   useContext,
@@ -11,7 +17,7 @@ import {
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
-import { api, ApiError, errorMessage, onTransferUpdate } from "@/lib/api";
+import { api, ApiError, errorMessage, onAccountRemoved, onTransferUpdate } from "@/lib/api";
 import type { AppSettings, DriveAccount, DriveFile, DriveKind, TransferTask } from "@/types/drive";
 
 type DriveTree = Record<string, DriveFile[]>;
@@ -24,6 +30,16 @@ interface State {
   tree: Tree;
   transfers: TransferTask[];
   settings: AppSettings;
+}
+
+/** 对外暴露的状态切片：不含 transfers（走 useTransfers） */
+interface CoreState {
+  drivesLoaded: boolean;
+  drives: DriveAccount[];
+  tree: Tree;
+  settings: AppSettings;
+  /** undefined 表示该目录还没加载过 */
+  listChildren: (driveId: string, fid: string) => DriveFile[] | undefined;
 }
 
 type Action =
@@ -50,9 +66,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   speedLimit: 0,
   speedWindow: { enabled: false, start: "23:00", end: "08:00", kbPerSec: 512 },
   notify: true,
+  clipboardWatch: true,
   confirmDelete: true,
   closeAction: "ask",
   viewMode: "list",
+  accent: "blue",
+  density: "comfortable",
+  webhookUrl: "",
 };
 /** 上传完成后延迟刷新目标目录，同一目录连续完成多个文件时只刷新一次 */
 const REFRESH_DELAY_MS = 800;
@@ -82,10 +102,15 @@ function loadSettings(): AppSettings {
       speedLimit: Math.max(0, Math.floor(Number(parsed.speedLimit) || 0)),
       speedWindow: normalizeSpeedWindow(parsed.speedWindow),
       notify: typeof parsed.notify === "boolean" ? parsed.notify : DEFAULT_SETTINGS.notify,
+      clipboardWatch:
+        typeof parsed.clipboardWatch === "boolean" ? parsed.clipboardWatch : DEFAULT_SETTINGS.clipboardWatch,
       confirmDelete:
         typeof parsed.confirmDelete === "boolean" ? parsed.confirmDelete : DEFAULT_SETTINGS.confirmDelete,
       closeAction: parsed.closeAction === "tray" || parsed.closeAction === "exit" ? parsed.closeAction : "ask",
       viewMode: parsed.viewMode === "grid" ? "grid" : "list",
+      accent: typeof parsed.accent === "string" ? parsed.accent : DEFAULT_SETTINGS.accent,
+      density: parsed.density === "compact" ? "compact" : "comfortable",
+      webhookUrl: typeof parsed.webhookUrl === "string" ? parsed.webhookUrl : "",
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -180,14 +205,20 @@ function reducer(state: State, action: Action): State {
   }
 }
 
+/** 浏览器预览没有后端，同步类失败静默；其余报错 */
+function reportSyncError(title: string): (e: unknown) => void {
+  return (e) => {
+    if (e instanceof ApiError && e.code === "unsupported") return;
+    toast.error(title, { description: errorMessage(e) });
+  };
+}
+
 // 只依赖 dispatch 和读取最新状态的函数，创建一次后引用保持不变，组件可以放心写进 effect 依赖
 function createActions(dispatch: Dispatch<Action>, getState: () => State) {
   // 已移除的任务可能还有在途的进度事件，收到时忽略
   const removedTransfers = new Set<string>();
   const refreshTimers = new Map<string, number>();
-  const report = (title: string) => (e: unknown) => {
-    toast.error(title, { description: errorMessage(e) });
-  };
+  const report = reportSyncError;
 
   async function loadChildren(driveId: string, fid: string) {
     const files = await api.listFiles(driveId, fid);
@@ -293,7 +324,14 @@ function createActions(dispatch: Dispatch<Action>, getState: () => State) {
       dispatch({ type: "addTransfers", tasks });
       return tasks;
     },
-    loadTransfers: async () => dispatch({ type: "addTransfers", tasks: await api.listTransfers() }),
+    async loadTransfers() {
+      try {
+        dispatch({ type: "addTransfers", tasks: await api.listTransfers() });
+      } catch (e) {
+        // 启动时拿不到任务列表不能静默：后端可能还有任务在跑，UI 却显示为空
+        reportSyncError("读取传输任务失败")(e);
+      }
+    },
     receiveTransfer(task: TransferTask) {
       if (removedTransfers.has(task.id)) return;
       dispatch({ type: "updateTransfer", task });
@@ -312,13 +350,24 @@ function createActions(dispatch: Dispatch<Action>, getState: () => State) {
       api.resumeAll().catch(report("开始失败"));
     },
     removeTransfer(id: string) {
+      const task = getState().transfers.find((t) => t.id === id);
       removedTransfers.add(id);
       dispatch({ type: "removeTransfer", id });
-      api.removeTransfer(id).catch(report("移除任务失败"));
+      // 乐观移除后失败要回滚：否则后端任务还在跑，UI 却永远看不到它了
+      api.removeTransfer(id).catch((e) => {
+        removedTransfers.delete(id);
+        if (task) dispatch({ type: "updateTransfer", task });
+        report("移除任务失败")(e);
+      });
     },
     clearDone() {
+      const done = getState().transfers.filter((t) => t.status === "done");
       dispatch({ type: "clearDone" });
-      api.clearDone().catch(report("清除失败"));
+      // 同上：失败回滚被清掉的历史，避免前后端记录分叉
+      api.clearDone().catch((e) => {
+        dispatch({ type: "addTransfers", tasks: done });
+        report("清除失败")(e);
+      });
     },
     updateSettings: (patch: Partial<AppSettings>) => dispatch({ type: "updateSettings", patch }),
   };
@@ -326,18 +375,9 @@ function createActions(dispatch: Dispatch<Action>, getState: () => State) {
 
 type Actions = ReturnType<typeof createActions>;
 
-function createStore(state: State, actions: Actions) {
-  return {
-    state,
-    /** undefined 表示该目录还没加载过 */
-    listChildren: (driveId: string, fid: string): DriveFile[] | undefined => state.tree[driveId]?.[fid],
-    ...actions,
-  };
-}
-
-export type AppStore = ReturnType<typeof createStore>;
-
-const AppStoreContext = createContext<AppStore | null>(null);
+const StateContext = createContext<CoreState | null>(null);
+const TransfersContext = createContext<TransferTask[] | null>(null);
+const ActionsContext = createContext<Actions | null>(null);
 
 export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, undefined, init);
@@ -363,30 +403,49 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   // 先订阅再拉取，避免漏掉两者之间的事件；页面刷新后也能拿回后端里的任务
   useEffect(() => {
     const unlisten = onTransferUpdate(actions.receiveTransfer);
-    actions.loadTransfers().catch(() => {});
+    actions.loadTransfers();
     return () => {
       void unlisten.then((fn) => fn());
     };
   }, [actions]);
 
+  // 健康监听判定登录失效的账号：移出侧边栏并提示（视图回退由 App.tsx 处理）
   useEffect(() => {
-    api.setMaxConcurrent(state.settings.maxConcurrent).catch(() => {});
+    const unlisten = onAccountRemoved(({ driveId, name, reason }) => {
+      dispatch({ type: "removeDrive", id: driveId });
+      toast.warning(`「${name}」登录已失效，已自动移除`, { description: reason, duration: 10000 });
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  useEffect(() => {
+    api.setMaxConcurrent(state.settings.maxConcurrent).catch(reportSyncError("应用并发数设置失败"));
   }, [state.settings.maxConcurrent]);
 
   useEffect(() => {
-    api.setConnections(state.settings.connections).catch(() => {});
+    api.setConnections(state.settings.connections).catch(reportSyncError("应用分片数设置失败"));
   }, [state.settings.connections]);
 
   useEffect(() => {
-    api.setSpeedLimit(state.settings.speedLimit).catch(() => {});
+    api.setSpeedLimit(state.settings.speedLimit).catch(reportSyncError("应用限速设置失败"));
   }, [state.settings.speedLimit]);
 
   useEffect(() => {
     const window = state.settings.speedWindow;
     api
       .setSpeedWindow(window.enabled, window.start, window.end, window.kbPerSec)
-      .catch(() => {});
+      .catch(reportSyncError("应用限速时段设置失败"));
   }, [state.settings.speedWindow]);
+
+  useEffect(() => {
+    api.setWebhook(state.settings.webhookUrl.trim()).catch(reportSyncError("应用事件推送设置失败"));
+  }, [state.settings.webhookUrl]);
+
+  useEffect(() => {
+    api.setClipboardWatch(state.settings.clipboardWatch).catch(reportSyncError("剪贴板识别开关设置失败"));
+  }, [state.settings.clipboardWatch]);
 
   // 传输从进行中变成完成 / 失败时发系统通知；窗口在前台时不打扰，启动时载入的旧任务也不算。
   // 同一批变化合成一条，免得一次传完几十个文件就弹几十条
@@ -416,12 +475,41 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
   }, [state.settings]);
 
-  const store = useMemo(() => createStore(state, actions), [state, actions]);
-  return <AppStoreContext.Provider value={store}>{children}</AppStoreContext.Provider>;
+  // core 只在网盘/树/设置变化时换引用，传输进度事件不会触发它的消费者重渲染
+  const core = useMemo<CoreState>(
+    () => ({
+      drivesLoaded: state.drivesLoaded,
+      drives: state.drives,
+      tree: state.tree,
+      settings: state.settings,
+      listChildren: (driveId: string, fid: string) => state.tree[driveId]?.[fid],
+    }),
+    [state.drivesLoaded, state.drives, state.tree, state.settings],
+  );
+
+  return (
+    <ActionsContext.Provider value={actions}>
+      <TransfersContext.Provider value={state.transfers}>
+        <StateContext.Provider value={core}>{children}</StateContext.Provider>
+      </TransfersContext.Provider>
+    </ActionsContext.Provider>
+  );
 }
 
-export function useAppStore(): AppStore {
-  const store = useContext(AppStoreContext);
-  if (!store) throw new Error("useAppStore must be used within AppStoreProvider");
-  return store;
+export function useAppState(): CoreState {
+  const state = useContext(StateContext);
+  if (!state) throw new Error("useAppState must be used within AppStoreProvider");
+  return state;
+}
+
+export function useTransfers(): TransferTask[] {
+  const transfers = useContext(TransfersContext);
+  if (!transfers) throw new Error("useTransfers must be used within AppStoreProvider");
+  return transfers;
+}
+
+export function useAppActions(): Actions {
+  const actions = useContext(ActionsContext);
+  if (!actions) throw new Error("useAppActions must be used within AppStoreProvider");
+  return actions;
 }

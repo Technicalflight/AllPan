@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { CopyX, RefreshCw, Trash2 } from "lucide-react";
 import { ErrorView, InlineError, StateView } from "@/components/common/state-view";
@@ -17,6 +17,8 @@ export function DuplicatesPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  // 重新扫描按钮强制绕过 10 分钟树缓存；删除成功后本地摘除（不触发重扫）
+  const forceRef = useRef(false);
   // 勾选待删除的副本：driveId:fid
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState(false);
@@ -39,7 +41,10 @@ export function DuplicatesPage() {
       if (!cancelled) setProgress(e.payload);
     });
     api
-      .duplicatesAll()
+      .duplicatesAll(forceRef.current)
+      .finally(() => {
+        if (!cancelled) forceRef.current = false;
+      })
       .then((report) => {
         if (!cancelled) setReport(report);
       })
@@ -94,14 +99,36 @@ export function DuplicatesPage() {
     if (!window.confirm(`确定删除选中的 ${selected.size} 个重复文件吗？删除后可在对应网盘回收站恢复。`)) return;
     setBusy(true);
     try {
+      // 逐盘删除，一项失败不影响其他盘；成功项本地摘除、失败项保留勾选，
+      // 重试只重发失败的盘，不会对已删文件重复下发
+      const driveNames = new Map(
+        (report?.groups ?? []).flatMap((g) => g.files.map((f) => [f.driveId, f.driveName] as const)),
+      );
+      const failed: string[] = [];
+      const deleted = new Set<string>();
       for (const [driveId, fids] of selectedByDrive) {
-        await api.deleteFiles(driveId, fids);
+        try {
+          await api.deleteFiles(driveId, fids);
+          for (const fid of fids) deleted.add(`${driveId}:${fid}`);
+        } catch (e) {
+          failed.push(`${driveNames.get(driveId) ?? driveId}：${errorMessage(e)}`);
+        }
       }
-      // 删除后重新扫描
-      setSelected(new Set());
-      setReloadKey((k) => k + 1);
-    } catch (e) {
-      setError(errorMessage(e));
+      if (deleted.size > 0) {
+        setSelected((prev) => new Set([...prev].filter((k) => !deleted.has(k))));
+        // 本地摘除已删除的文件：只剩一份的组不再算重复，省一次全量重扫
+        setReport((prev) =>
+          prev
+            ? {
+                ...prev,
+                groups: prev.groups
+                  .map((g) => ({ ...g, files: g.files.filter((f) => !deleted.has(fileKey(f))) }))
+                  .filter((g) => g.files.length > 1),
+              }
+            : prev,
+        );
+      }
+      setError(failed.length > 0 ? `部分删除失败：${failed.join("；")}` : null);
     } finally {
       setBusy(false);
     }
@@ -114,7 +141,15 @@ export function DuplicatesPage() {
       <PageHeader
         actions={
           <>
-          <Button variant="outline" size="sm" onClick={() => setReloadKey((k) => k + 1)} disabled={loading}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              forceRef.current = true;
+              setReloadKey((k) => k + 1);
+            }}
+            disabled={loading}
+          >
             <RefreshCw />
             重新扫描
           </Button>

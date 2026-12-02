@@ -766,6 +766,9 @@ fn spawn_browser(exe: &Path, data_dir: &Path, profile: &str, port: u16) -> Resul
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
 
+    // NTFS 文件名本不允许引号，这里过滤是纵深防御：profile 名无论如何不能
+    // 变成命令行注入的载体
+    let profile = profile.replace('"', "");
     let args = format!(
         "\"{exe}\" --user-data-dir=\"{data}\" --profile-directory=\"{profile}\" --headless \
          --remote-debugging-port={port} --no-first-run --no-default-browser-check --disable-sync \
@@ -837,11 +840,10 @@ async fn wait_debug_ready(launched: &LaunchedBrowser, port: u16) -> Result<()> {
             return Err(AppError::Internal("浏览器的调试端口迟迟没有就绪".into()));
         }
         // 固定指向我们自己拉起的浏览器调试端点（127.0.0.1），不是用户输入的地址
-        if let Ok(resp) = http.get(&url).send().await {
-            if resp.status().is_success() {
+        if let Ok(resp) = http.get(&url).send().await
+            && resp.status().is_success() {
                 return Ok(());
             }
-        }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
@@ -1055,7 +1057,7 @@ fn decode_ls_value(value: &[u8]) -> Option<String> {
 }
 
 fn utf16le(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     String::from_utf16_lossy(&units)
 }
 

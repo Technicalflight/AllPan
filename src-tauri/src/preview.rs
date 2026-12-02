@@ -118,7 +118,7 @@ impl Preview {
                 .map(|r| {
                     r.headers()
                         .iter()
-                        .map(|(n, v)| format!("{n}: {}", String::from_utf8_lossy(v.as_bytes())))
+                        .map(|(n, v)| redact_header(n.as_str(), &String::from_utf8_lossy(v.as_bytes())))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -192,6 +192,18 @@ impl Preview {
     }
 }
 
+/// 诊断日志脱敏：凭据类头的值不能进终端/日志（Cookie 型网盘的头就是完整账号凭据），
+/// 只留头名与长度；其余头（UA/Referer/Range 等 OSS 签名排障要用）保留原值
+fn redact_header(name: &str, value: &str) -> String {
+    const SENSITIVE: [&str; 5] =
+        ["cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token"];
+    if SENSITIVE.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+        format!("{name}: <凭据已脱敏，长度 {}>", value.len())
+    } else {
+        format!("{name}: {value}")
+    }
+}
+
 /// 从完整响应里取出 [start, end] 这一段：前面的边读边丢，取够就丢掉连接，不读剩下的
 async fn read_window(response: reqwest::Response, start: u64, end: u64) -> Result<Vec<u8>> {
     let mut stream = response.bytes_stream();
@@ -213,13 +225,31 @@ async fn read_window(response: reqwest::Response, start: u64, end: u64) -> Resul
     Ok(body)
 }
 
+/// 允许跨域读预览流的 origin：只有应用自身窗口（生产 tauri:// 与开发 vite）。
+/// 不再用 `*`：任何被加载进 webview 的远程内容都能凭它拉取 allpan:// 的文件字节
+const APP_ORIGINS: [&str; 4] = [
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "http://localhost:1420",
+];
+
+/// 请求 Origin 在白名单里就回显它（CORS 凭据模式要求精确匹配，不能用 *）
+fn cors_origin(request: &Request<Vec<u8>>) -> Option<String> {
+    let origin = request.headers().get(header::ORIGIN)?.to_str().ok()?;
+    APP_ORIGINS
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(origin))
+        .then(|| origin.to_owned())
+}
+
 /// 自定义协议入口，在异步任务里处理，不阻塞 webview
 pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: Request<Vec<u8>>, responder: UriSchemeResponder) {
     let app = ctx.app_handle().clone();
     tauri::async_runtime::spawn(async move {
         let response = serve(&app, &request).await.unwrap_or_else(|e| {
             eprintln!("[allpan] 预览失败：{e}");
-            error_response(&e)
+            error_response(&e, cors_origin(&request))
         });
         responder.respond(response);
     });
@@ -238,8 +268,13 @@ async fn serve<R: Runtime>(app: &AppHandle<R>, request: &Request<Vec<u8>>) -> Re
         .header(header::CONTENT_TYPE, mime_for(&ext))
         .header(header::CONTENT_LENGTH, chunk.body.len())
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        .header(header::CACHE_CONTROL, "no-store");
+    let builder = match cors_origin(request) {
+        Some(o) => builder
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, o)
+            .header(header::VARY, "Origin"),
+        None => builder,
+    };
     let builder = match (chunk.range, chunk.size) {
         (Some((start, end)), Some(size)) => builder
             .status(StatusCode::PARTIAL_CONTENT)
@@ -249,16 +284,22 @@ async fn serve<R: Runtime>(app: &AppHandle<R>, request: &Request<Vec<u8>>) -> Re
     builder.body(chunk.body).map_err(|e| AppError::Internal(e.to_string()))
 }
 
-fn error_response(e: &AppError) -> Response<Vec<u8>> {
+fn error_response(e: &AppError, origin: Option<String>) -> Response<Vec<u8>> {
     let status = match e {
         AppError::Invalid(_) => StatusCode::BAD_REQUEST,
         AppError::Auth(_) => StatusCode::UNAUTHORIZED,
         _ => StatusCode::BAD_GATEWAY,
     };
-    Response::builder()
+    let builder = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
+    let builder = match origin {
+        Some(o) => builder
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, o)
+            .header(header::VARY, "Origin"),
+        None => builder,
+    };
+    builder
         .body(e.to_string().into_bytes())
         .expect("固定的响应头总是合法的")
 }

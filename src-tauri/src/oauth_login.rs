@@ -353,7 +353,8 @@ async fn exchange_code(
 ) -> std::result::Result<TokenSet, String> {
     let (client_id, client_secret) = client_with(kind, extra);
     // 切换客户端：每次换令牌实时探测代理状态（开关即改即生效）
-    let switch = crate::net_proxy::SwitchingClient::new().expect("HTTP 客户端构建不会失败");
+    let switch = crate::net_proxy::SwitchingClient::new()
+        .map_err(|e| format!("HTTP 客户端构建失败：{e}"))?;
     let http = switch.client();
     let response = http
         .post(token_url(kind))

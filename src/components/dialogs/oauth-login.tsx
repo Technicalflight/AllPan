@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { api, errorMessage } from "@/lib/api";
 import { DRIVE_KINDS } from "@/lib/drive-kinds";
-import { useAppStore } from "@/store/app-store";
+import { useAppActions } from "@/store/app-store";
 import type { DriveAccount, DriveKind } from "@/types/drive";
 
 const POLL_MS = 1500;
@@ -28,7 +28,7 @@ type Phase = "idle" | "waiting" | "error";
 
 /** 浏览器 OAuth 授权登录（OneDrive / Google Drive） */
 export function OAuthLogin({ kind, name, onDone }: OAuthLoginProps) {
-  const { insertDrive } = useAppStore();
+  const { insertDrive } = useAppActions();
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState<string | null>(null);
   // 用户自有应用凭据（百度开放平台等）：授权前填 appKey/appSecret

@@ -15,7 +15,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ApiError, errorMessage } from "@/lib/api";
 import { DRIVE_KINDS, DRIVE_KIND_LIST, type DriveKindMeta } from "@/lib/drive-kinds";
 import { cn } from "@/lib/utils";
-import { useAppStore } from "@/store/app-store";
+import { useAppState, useAppActions } from "@/store/app-store";
 import type { DriveAccount, DriveKind } from "@/types/drive";
 
 /** 支持扫码登录的网盘，默认展示扫码 */
@@ -125,7 +125,8 @@ function KindList({
 }
 
 function AddDriveForm({ onDone }: { onDone: (drive: DriveAccount) => void }) {
-  const { state, addDrive } = useAppStore();
+  const state = useAppState();
+  const { addDrive } = useAppActions();
   const id = useId();
   const [kind, setKind] = useState<DriveKind>("alipan");
   const [mode, setMode] = useState<LoginMode>("qr"); // changeKind 会按网盘改默认页

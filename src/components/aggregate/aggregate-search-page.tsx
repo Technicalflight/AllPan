@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Search, SquareArrowOutUpRight } from "lucide-react";
 import { ErrorView, InlineError, LoadingView, StateView } from "@/components/common/state-view";
 import { PageHeader } from "@/components/layout/page-header";
@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { api, errorMessage, type AggregatedSearch, type SearchHit } from "@/lib/api";
+import { tintOfLabel } from "@/lib/drive-kinds";
 import { formatSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -19,13 +20,22 @@ export function AggregateSearchPage({
   onOpenDrive: (driveId: string) => void;
 }) {
   const [keyword, setKeyword] = useState(initialKeyword);
+  // 输入防抖：停止输入 300ms 后才真正发起跨盘搜索（每键一次并行搜全部网盘会触发限流）
+  const [debounced, setDebounced] = useState(initialKeyword);
   const [result, setResult] = useState<AggregatedSearch | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  // 回车/重新搜索走 force=true 绕过缓存；输入防抖触发的搜索走 60s 缓存
+  const forceRef = useRef(false);
   const [filter, setFilter] = useState("all");
 
-  const trimmed = keyword.trim();
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(keyword), 300);
+    return () => clearTimeout(timer);
+  }, [keyword]);
+
+  const trimmed = debounced.trim();
 
   useEffect(() => {
     if (!trimmed) {
@@ -36,7 +46,7 @@ export function AggregateSearchPage({
     setLoading(true);
     setError(null);
     api
-      .searchAll(trimmed)
+      .searchAll(trimmed, forceRef.current)
       .then((result) => {
         if (!cancelled) setResult(result);
       })
@@ -44,7 +54,10 @@ export function AggregateSearchPage({
         if (!cancelled) setError(errorMessage(e));
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          forceRef.current = false;
+          setLoading(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -65,7 +78,15 @@ export function AggregateSearchPage({
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader
         actions={
-          <Button variant="outline" size="sm" onClick={() => setReloadKey((k) => k + 1)} disabled={loading || !trimmed}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              forceRef.current = true;
+              setReloadKey((k) => k + 1);
+            }}
+            disabled={loading || !trimmed}
+          >
             重新搜索
           </Button>
         }
@@ -80,7 +101,12 @@ export function AggregateSearchPage({
             placeholder="输入关键词，搜索全部网盘"
             onChange={(e) => setKeyword(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") setReloadKey((k) => k + 1);
+              // 回车立即生效（跳过防抖等待）并强制刷新
+              if (e.key === "Enter") {
+                setDebounced(keyword);
+                forceRef.current = true;
+                setReloadKey((k) => k + 1);
+              }
             }}
           />
           <Button onClick={() => setReloadKey((k) => k + 1)} disabled={loading || !trimmed}>
@@ -141,7 +167,10 @@ function HitRow({ hit, onOpenDrive }: { hit: SearchHit; onOpenDrive: (driveId: s
           {hit.file.time ?? "—"} · {hit.file.isDir ? "文件夹" : formatSize(hit.file.size ?? 0)}
         </p>
       </div>
-      <Badge variant="outline">{hit.driveName}</Badge>
+      <Badge variant="outline" className="gap-1.5">
+        <span className="size-1.5 rounded-full" style={{ background: tintOfLabel(hit.kindLabel) }} aria-hidden />
+        {hit.driveName}
+      </Badge>
       <Button
         variant="ghost"
         size="sm"

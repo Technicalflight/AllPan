@@ -1,7 +1,16 @@
 // Rust 端命令的类型化封装，命令定义见 src-tauri/src/commands.rs。
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { DriveAccount, DriveFile, DriveKind, TransferTask } from "@/types/drive";
+import type {
+  AggregatedShares,
+  AggregatedSpace,
+  DriveAccount,
+  DriveFile,
+  DriveKind,
+  SyncProgress,
+  SyncTask,
+  TransferTask,
+} from "@/types/drive";
 
 /** Rust 端 AppError 序列化为 `{ code, message }`，见 src-tauri/src/error.rs */
 export class ApiError extends Error {
@@ -29,8 +38,30 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   } catch (e) {
     const err = toApiError(e);
     console.error(`[allpan] ${cmd} 失败`, err.code, err.message);
+    // 操作报登录失效时对该盘立即探活（monitor.rs），真失效的账号几秒内自动移除；
+    // 探活自身报错不再递归触发
+    if (err.code === "auth" && cmd !== "probe_account" && typeof args?.driveId === "string") {
+      scheduleAuthProbe(args.driveId);
+    }
     throw err;
   }
+}
+
+/** 账号健康探活（monitor.rs）：连续两次登录态失败的账号后端会自动移除并广播事件 */
+export const probeAccount = (driveId: string) => call<boolean>("probe_account", { driveId });
+
+// 同一盘的并行请求可能同时报 auth，防抖合并成一次探活
+const authProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+function scheduleAuthProbe(driveId: string) {
+  const existing = authProbeTimers.get(driveId);
+  if (existing) clearTimeout(existing);
+  authProbeTimers.set(
+    driveId,
+    setTimeout(() => {
+      authProbeTimers.delete(driveId);
+      void probeAccount(driveId).catch(() => {});
+    }, 4000),
+  );
 }
 
 export function errorMessage(e: unknown): string {
@@ -114,6 +145,13 @@ export interface TrashBucket {
   supported: boolean;
   items: DriveFile[];
   error: string | null;
+}
+
+/** 聚合回收站结果：带采集时刻，前端据此显示数据年龄 */
+export interface TrashAllResult {
+  buckets: TrashBucket[];
+  /** 数据采集时刻（Unix 毫秒） */
+  fetchedAt: number;
 }
 
 export interface DuplicateFile {
@@ -255,9 +293,24 @@ export const api = {
   listFiles: (driveId: string, fid: string) => call<DriveFile[]>("list_files", { driveId, fid }),
   /** 按文件名搜索整个网盘；不支持的网盘会报“暂未支持” */
   searchFiles: (driveId: string, keyword: string) => call<DriveFile[]>("search_files", { driveId, keyword }),
-  searchAll: (keyword: string) => call<AggregatedSearch>("search_all", { keyword }),
-  trashAll: () => call<TrashBucket[]>("trash_all"),
-  duplicatesAll: () => call<DuplicatesReport>("duplicates_all"),
+  searchAll: (keyword: string, force = false) =>
+    call<AggregatedSearch>("search_all", { keyword, force }),
+  trashAll: (force: boolean) => call<TrashAllResult>("trash_all", { force }),
+  duplicatesAll: (force = false) => call<DuplicatesReport>("duplicates_all", { force }),
+  /** 空间分析（容量中心）：各盘类型分布 + 大文件榜，与重复清理共用树缓存 */
+  spaceAll: (force = false) => call<AggregatedSpace>("space_all", { force }),
+  /** 分享中心：各网盘「我创建的分享」聚合 */
+  mySharesAll: (force = false) => call<AggregatedShares>("shares_all", { force }),
+  cancelShare: (driveId: string, shareIds: string[]) => call<void>("cancel_share", { driveId, shareIds }),
+  /** 目录同步与备份 */
+  syncList: () => call<SyncTask[]>("sync_list"),
+  syncSave: (task: SyncTask) => call<SyncTask>("sync_save", { task }),
+  syncRemove: (id: string) => call<void>("sync_remove", { id }),
+  syncRunNow: (id: string) => call<boolean>("sync_run_now", { id }),
+  /** 传输事件推送地址（webhook） */
+  setWebhook: (url: string) => call<void>("set_webhook", { url }),
+  /** 剪贴板分享识别开关（clipboard_watch.rs） */
+  setClipboardWatch: (enabled: boolean) => call<void>("set_clipboard_watch", { enabled }),
   createFolder: (driveId: string, parentFid: string, name: string) =>
     call<DriveFile>("create_folder", { driveId, parentFid, name }),
   renameFile: (driveId: string, fid: string, name: string) => call<void>("rename_file", { driveId, fid, name }),
@@ -277,6 +330,9 @@ export const api = {
     call<void>("move_files", { driveId, fids, targetFid }),
   copyFiles: (driveId: string, fids: string[], targetFid: string) =>
     call<void>("copy_files", { driveId, fids, targetFid }),
+  /** 跨盘转存：A 盘文件/文件夹复制到 B 盘（下载到本地暂存再上传，任务进传输列表） */
+  addCrossTransfer: (sourceDriveId: string, targetDriveId: string, targetParentFid: string, files: DriveFile[]) =>
+    call<TransferTask[]>("start_cross_transfer", { sourceDriveId, targetDriveId, targetParentFid, files }),
   /** 回收站里的文件，time 是删除时间 */
   listTrash: (driveId: string) => call<DriveFile[]>("list_trash", { driveId }),
   restoreFiles: (driveId: string, fids: string[]) => call<void>("restore_files", { driveId, fids }),
@@ -318,4 +374,33 @@ export const api = {
 export function onTransferUpdate(handler: (task: TransferTask) => void): Promise<UnlistenFn> {
   if (!isTauri()) return Promise.resolve(() => {});
   return listen<TransferTask>("transfer://update", (e) => handler(e.payload));
+}
+
+/** 目录同步任务的进度事件，见 src-tauri/src/sync.rs */
+export function onSyncProgress(handler: (progress: SyncProgress) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return Promise.resolve(() => {});
+  return listen<SyncProgress>("sync://progress", (e) => handler(e.payload));
+}
+
+/** 账号被健康监听自动移除（登录失效连续两击），见 src-tauri/src/monitor.rs */
+export interface AccountRemovedEvent {
+  driveId: string;
+  name: string;
+  reason: string;
+}
+
+export function onAccountRemoved(handler: (event: AccountRemovedEvent) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return Promise.resolve(() => {});
+  return listen<AccountRemovedEvent>("account://removed", (e) => handler(e.payload));
+}
+
+/** 剪贴板里识别到网盘链接/口令（clipboard_watch.rs） */
+export interface ClipboardShareEvent {
+  label: string;
+  text: string;
+}
+
+export function onClipboardShare(handler: (event: ClipboardShareEvent) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return Promise.resolve(() => {});
+  return listen<ClipboardShareEvent>("clipboard://share", (e) => handler(e.payload));
 }

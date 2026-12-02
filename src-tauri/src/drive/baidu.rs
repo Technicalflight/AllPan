@@ -24,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, UploadCtx,
-    UploadProgress, describe_failure, format_unix, now_time, public_url, share_session,
+    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, ShareRecord,
+    UploadCtx, UploadProgress, describe_failure, format_unix, now_time, public_url, share_session,
 };
 use crate::error::{AppError, Result};
 use crate::secrets::Credentials;
@@ -109,7 +109,13 @@ impl Baidu {
 
     /// 返回原始 JSON，由调用方检查 errno
     async fn get_raw(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        read(self.request(self.http.get(format!("{API}{path}"))).query(query)).await
+        let value = read(self.request(self.http.get(format!("{API}{path}"))).query(query)).await?;
+        // 任何接口撞上风控（132/31034）都在这里登记验证挑战，前端据此弹短信验证；
+        // gettemplatevariable 本身是取挑战令牌的接口，排除掉防递归
+        if matches!(errno_of(&value), 132 | 31034) && path != "/api/gettemplatevariable" {
+            self.capture_challenge(&value).await;
+        }
+        Ok(value)
     }
 
     async fn post_raw(&self, path: &str, query: &[(&str, &str)], form: &[(&str, &str)]) -> Result<Value> {
@@ -118,7 +124,11 @@ impl Baidu {
             .query(query)
             .query(&[("bdstoken", self.bdstoken.as_str())])
             .form(form);
-        read(request).await
+        let value = read(request).await?;
+        if matches!(errno_of(&value), 132 | 31034) {
+            self.capture_challenge(&value).await;
+        }
+        Ok(value)
     }
 
     /// 返回 (路径, 是否已存在)；同名的已存在时返回它的路径
@@ -272,7 +282,7 @@ impl Baidu {
     async fn run_task(&self, value: Value) -> Result<()> {
         let errno = errno_of(&value);
         if errno != 0 {
-            self.capture_challenge(&value).await;
+            // 132/31034 的挑战登记已在 post_raw 里做过
             return Err(errno_error(errno, &value));
         }
         match task_id(&value) {
@@ -288,7 +298,7 @@ impl Baidu {
             let value = self.get_raw("/share/taskquery", &[("taskid", taskid)]).await?;
             let errno = errno_of(&value);
             if errno != 0 {
-                self.capture_challenge(&value).await;
+                // 风控挑战已在 get_raw 里登记
                 return Err(errno_error(errno, &value));
             }
             match value.get("status").and_then(Value::as_str) {
@@ -307,12 +317,13 @@ impl Baidu {
         }
     }
 
-    /// errno 132（安全验证）时拿一次性 forceverify 令牌登记给 baidu_verify。
-    /// 132 响应本身不带 authtoken（只有 authwidget 的 saferand/safesign）——网页端是
+    /// 风控（132 安全验证 / 31034 风控拦截）时拿一次性 forceverify 令牌登记给 baidu_verify。
+    /// 响应本身不带 authtoken（只有 authwidget 的 saferand/safesign）——网页端是
     /// 触发验证时调 /api/gettemplatevariable?fields=["token"] 取的（页面内嵌 yunData.token 同源），
     /// 我们用同一接口 + 已有会话 Cookie 即可拿到，走应用内短信验证
     async fn capture_challenge(&self, value: &Value) {
-        if errno_of(value) != 132 {
+        let errno = errno_of(value);
+        if errno != 132 && errno != 31034 {
             return;
         }
         let token = match self.forceverify_token().await {
@@ -328,9 +339,13 @@ impl Baidu {
 
     /// forceverify 的一次性令牌；token 字段和 bdstoken 同属 gettemplatevariable
     async fn forceverify_token(&self) -> Result<String> {
-        let value = self
-            .get_raw("/api/gettemplatevariable", &[("fields", r#"["token"]"#)])
-            .await?;
+        // 不走 get_raw（它会把风控 errno 重新送回 capture_challenge，形成 async 递归），
+        // 这里直接裸请求同一个接口
+        let value = read(
+            self.request(self.http.get(format!("{API}/api/gettemplatevariable")))
+                .query(&[("fields", r#"["token"]"#)]),
+        )
+        .await?;
         let vars: TemplateVars = check(value)?;
         vars.result
             .token
@@ -341,6 +356,25 @@ impl Baidu {
 
 /// 分享链接相关：提取码验证 → 列出分享内容 → 转存到自己的网盘
 impl Baidu {
+    /// 新鲜的 bdstoken（gettemplatevariable 直读，不走 get_raw）；拿不到回落登录时缓存的
+    async fn fresh_bdstoken(&self) -> String {
+        let value = read(
+            self.request(self.http.get(format!("{API}/api/gettemplatevariable")))
+                .query(&[("fields", r#"["bdstoken"]"#)]),
+        )
+        .await;
+        match value {
+            Ok(value) => value
+                .get("result")
+                .and_then(|r| r.get("bdstoken"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.bdstoken.clone()),
+            Err(_) => self.bdstoken.clone(),
+        }
+    }
+
     /// 访问别人的分享：带上分享页的 Referer，以及验证提取码后得到的 BDCLND
     fn share_request(&self, builder: RequestBuilder, surl: &str, randsk: &str) -> RequestBuilder {
         let bdclnd = format!("BDCLND={randsk}");
@@ -785,6 +819,92 @@ impl Drive for Baidu {
         Ok(ShareLink { url, password: (!pwd.is_empty()).then_some(pwd), expires_at, warning: None })
     }
 
+    /// 我创建的分享：GET /share/record（与 share/set 同族的 cookie 会话）。
+    /// 端点来自公开资料、尚未实测：字段对不上时报「响应无法识别」，不影响其他网盘
+    async fn list_my_shares(&self) -> Result<Vec<ShareRecord>> {
+        let mut records = Vec::new();
+        for page in 1u32.. {
+            super::check_page(page as usize)?;
+            let p = page.to_string();
+            let query = [("p", p.as_str()), ("order", "ctime"), ("desc", "1"), ("clienttype", "web")];
+            let value: serde_json::Value = check(self.get_raw("/share/record", &query).await?)?;
+            let list = value
+                .get("list")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| AppError::Api("分享列表响应无法识别（没有 list 字段）".into()))?;
+            for entry in list {
+                let share_id = entry
+                    .get("shareId")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    .to_string();
+                // 标题取值链：typicalPath → shareFor/title → items[0].server_filename。
+                // 部分记录（已过期/源文件已删）的 typicalPath 是状态文案而非路径，
+                // 多字段回退尽量显示出分享过的真实文件名
+                let title = ["typicalPath", "shareFor", "title"]
+                    .iter()
+                    .find_map(|key| {
+                        entry.get(*key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        entry
+                            .get("items")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|items| items.first())
+                            .and_then(|item| item.get("server_filename"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .unwrap_or_default()
+                    .trim_start_matches('/')
+                    .to_owned();
+                let created = entry
+                    .get("ctime")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(format_unix);
+                let expire_days = entry.get("expiredays").and_then(serde_json::Value::as_i64);
+                let password = entry
+                    .get("pwd")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                records.push(ShareRecord { share_id, title, url: String::new(), created, expire_days, password });
+            }
+            if list.len() < 100 {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
+    /// 取消分享。已按网页版抓包校准（2026-11-29）：
+    /// POST /share/cancel，表单 `shareid_list=[数字,数字]`（参数名全小写、值是不带
+    /// 引号的数字数组），bdstoken 在 query，clienttype=0，Referer 为分享管理页
+    async fn cancel_shares(&self, share_ids: &[String]) -> Result<()> {
+        if share_ids.is_empty() {
+            return Ok(());
+        }
+        let bdstoken = self.fresh_bdstoken().await;
+        let ids = json!(share_ids.iter().filter_map(|s| s.parse::<i64>().ok()).collect::<Vec<_>>()).to_string();
+        let value = read(
+            self.request(self.http.post(format!("{API}/share/cancel")))
+                .query(&[
+                    ("bdstoken", bdstoken.as_str()),
+                    ("channel", "chunlei"),
+                    ("clienttype", "0"),
+                    ("web", "1"),
+                ])
+                .header(reqwest::header::REFERER, "https://pan.baidu.com/share/manage")
+                .form(&[("shareid_list", ids.as_str())]),
+        )
+        .await?;
+        // 风控拦截（132/31034）照常登记验证挑战
+        if matches!(errno_of(&value), 132 | 31034) {
+            self.capture_challenge(&value).await;
+        }
+        let _: serde_json::Value = check(value)?;
+        Ok(())
+    }
+
     async fn move_files(&self, fids: &[String], target_fid: &str) -> Result<()> {
         self.transfer("move", "移动", fids, target_fid).await
     }
@@ -966,13 +1086,13 @@ fn errno_error(errno: i64, value: &Value) -> AppError {
     if errno == -6 {
         return AppError::Auth("百度网盘不认这份 Cookie，请在已登录的 pan.baidu.com 页面重新复制完整 Cookie".into());
     }
-    // errno 132 = 敏感操作触发了安全验证（风控）。响应带 authtoken 时驱动已把它登记给
-    // baidu_verify，前端收到这个错误会弹出短信验证对话框（passport getapi → send → check），
-    // 通过后重试原操作即可放行；没有绑定手机等场景回退到注入会话的浏览器窗口
-    if errno == 132 {
+    // errno 132（安全验证）/ 31034（风控拦截）都会驱动层登记验证挑战，前端收到
+    // 这类错误（消息含「安全验证」）会弹出短信验证对话框（passport getapi → send → check），
+    // 通过后重试原操作即可放行；没有绑定手机等场景回退到网页版操作
+    if errno == 132 || errno == 31034 {
         return AppError::Api(
-            "百度触发了安全验证：请在弹出的对话框中完成短信验证码校验，通过后会自动重试；\
-             若没有绑定手机或验证失败，可在浏览器里打开 pan.baidu.com 的回收站完成一次删除操作"
+            "百度触发了安全验证（风控）：请在弹出的对话框中完成短信验证码校验，通过后重试；\
+             若没有可用的验证方式，请稍后在网页版 pan.baidu.com 操作或重新登录"
                 .into(),
         );
     }

@@ -135,7 +135,9 @@ impl GoogleDrive {
     }
 
     async fn force_refresh(&self) -> Result<String> {
-        let _guard = self.refreshing.lock().await;
+        // 这里绝不能再抢 refreshing 锁：ensure_access 内部也要拿同一把，
+        // 先抢再调它就是自重入死锁（一次 401 挂死整个账号）。清空 access 后
+        // 由 ensure_access 走正常刷新路径，单飞语义由它内部的锁保证。
         *self.access.lock().expect("access lock") = (String::new(), Instant::now());
         self.ensure_access().await
     }

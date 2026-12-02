@@ -60,6 +60,27 @@ pub(super) struct PathsBody {
 }
 
 #[derive(Deserialize)]
+pub(super) struct ShareCancelBody {
+    #[serde(rename = "driveId")]
+    drive_id: String,
+    #[serde(rename = "shareIds")]
+    share_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct TrashQuery {
+    #[serde(default, rename = "driveId")]
+    drive_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct TrashRestoreBody {
+    #[serde(rename = "driveId")]
+    drive_id: String,
+    fids: Vec<String>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct TransferBody {
     paths: Vec<String>,
     /// 目标文件夹，必须和源文件在同一个网盘
@@ -165,4 +186,34 @@ pub(super) async fn download(
 
 pub(super) async fn link(State(hub): State<Arc<Hub>>, Query(q): Query<PathQuery>) -> HubResult<Json<Value>> {
     Ok(ok(hub.link(&q.path).await?))
+}
+
+/// 各网盘容量与用量
+pub(super) async fn quota(State(hub): State<Arc<Hub>>) -> HubResult<Json<Value>> {
+    Ok(ok(hub.quota().await?))
+}
+
+/// 各网盘「我创建的分享」聚合
+pub(super) async fn share_list(State(hub): State<Arc<Hub>>) -> HubResult<Json<Value>> {
+    Ok(ok(hub.share_list().await?))
+}
+
+pub(super) async fn share_cancel(
+    State(hub): State<Arc<Hub>>,
+    Json(body): Json<ShareCancelBody>,
+) -> HubResult<Json<Value>> {
+    hub.share_cancel(&body.drive_id, &body.share_ids).await?;
+    Ok(ok(json!({ "canceled": body.share_ids })))
+}
+
+pub(super) async fn trash_list(State(hub): State<Arc<Hub>>, Query(q): Query<TrashQuery>) -> HubResult<Json<Value>> {
+    Ok(ok(hub.trash_list(q.drive_id.as_deref()).await?))
+}
+
+pub(super) async fn trash_restore(
+    State(hub): State<Arc<Hub>>,
+    Json(body): Json<TrashRestoreBody>,
+) -> HubResult<Json<Value>> {
+    hub.trash_restore(&body.drive_id, &body.fids).await?;
+    Ok(ok(json!({ "restored": body.fids })))
 }

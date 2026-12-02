@@ -397,6 +397,84 @@ impl Hub {
         Ok(self.drive(&mount.drive_id).await?.share(&fids, &options).await?)
     }
 
+    /// 各网盘「我创建的分享」聚合（分享中心）。不支持的网盘 supported=false
+    pub(super) async fn share_list(&self) -> HubResult<Value> {
+        let manager = self.app.state::<DriveManager>();
+        let mut buckets = Vec::new();
+        for account in manager.list() {
+            let drive = self.drive(&account.id).await?;
+            let (supported, records, error) = match drive.list_my_shares().await {
+                Ok(records) => (true, json!(records), None),
+                Err(AppError::Unsupported(_)) => (false, json!([]), None),
+                Err(e) => (true, json!([]), Some(e.to_string())),
+            };
+            buckets.push(json!({
+                "driveId": account.id,
+                "driveName": account.name,
+                "supported": supported,
+                "records": records,
+                "error": error,
+            }));
+        }
+        Ok(json!({ "buckets": buckets }))
+    }
+
+    /// 取消某个网盘上的分享（share_list 返回的 shareId）
+    pub(super) async fn share_cancel(&self, drive_id: &str, share_ids: &[String]) -> HubResult<()> {
+        self.drive(drive_id).await?.cancel_shares(share_ids).await?;
+        Ok(())
+    }
+
+    /// 回收站列表。driveId 不给时聚合全部网盘；不支持的网盘 supported=false
+    pub(super) async fn trash_list(&self, drive_id: Option<&str>) -> HubResult<Value> {
+        let manager = self.app.state::<DriveManager>();
+        let accounts: Vec<_> = manager
+            .list()
+            .into_iter()
+            .filter(|a| drive_id.is_none_or(|id| a.id == id))
+            .collect();
+        let mut drives = Vec::new();
+        for account in accounts {
+            let drive = self.drive(&account.id).await?;
+            let (supported, items, error) = match drive.list_trash().await {
+                Ok(items) => (true, json!(items), None),
+                Err(AppError::Unsupported(_)) => (false, json!([]), None),
+                Err(e) => (true, json!([]), Some(e.to_string())),
+            };
+            drives.push(json!({
+                "driveId": account.id,
+                "driveName": account.name,
+                "supported": supported,
+                "items": items,
+                "error": error,
+            }));
+        }
+        Ok(json!({ "drives": drives }))
+    }
+
+    /// 把回收站里的文件恢复到原位置
+    pub(super) async fn trash_restore(&self, drive_id: &str, fids: &[String]) -> HubResult<()> {
+        self.drive(drive_id).await?.restore(fids).await?;
+        Ok(())
+    }
+
+    /// 各网盘容量与用量：直接取账号列表，不打网盘接口
+    pub(super) async fn quota(&self) -> HubResult<Value> {
+        let accounts = self.app.state::<DriveManager>().list();
+        let drives: Vec<Value> = accounts
+            .iter()
+            .map(|a| {
+                json!({
+                    "driveId": a.id,
+                    "name": a.name,
+                    "used": a.used,
+                    "total": a.total,
+                })
+            })
+            .collect();
+        Ok(json!({ "drives": drives }))
+    }
+
     /// 临时直链。要带账号 Cookie / Authorization 的不往外给，这类网盘只能走下载转发
     pub(super) async fn link(&self, path: &str) -> HubResult<Value> {
         let Node::Entry { mount, file, .. } = self.resolve(path).await? else {

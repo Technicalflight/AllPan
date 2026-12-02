@@ -272,3 +272,33 @@ export const DRIVE_KINDS: Record<DriveKind, DriveKindMeta> = {
 };
 
 export const DRIVE_KIND_LIST = Object.values(DRIVE_KINDS);
+
+/** 网盘品牌色：徽标色点、进度条等按品牌着色（侧栏图标用的是真实品牌 logo）。
+ *  取值是各网盘官方主色的近似值，视觉用途、不参与任何逻辑 */
+export const DRIVE_TINTS: Record<DriveKind, string> = {
+  alipan: "#FF6A00",
+  baidu: "#06A7FF",
+  baiduopen: "#06A7FF",
+  pan115: "#0E9D74",
+  quark: "#5468FF",
+  uc: "#FC4E41",
+  pan123: "#2C65F2",
+  lanzou: "#29A9E0",
+  lanzouclassic: "#29A9E0",
+  xunlei: "#2E6BE6",
+  c139: "#00A0E9",
+  guangya: "#F5A623",
+  tianyi: "#E34D59",
+  onedrive: "#0364B8",
+  gdrive: "#1FA463",
+  dropbox: "#0061FF",
+  box: "#0061D5",
+  webdav: "#8B5CF6",
+  local: "#6B7280",
+};
+
+/** 按网盘类型显示名取品牌色；匹配不到回落中性灰 */
+export function tintOfLabel(label: string): string {
+  const kind = DRIVE_KIND_LIST.find((k) => k.label === label)?.kind;
+  return kind ? DRIVE_TINTS[kind] : "#6B7280";
+}

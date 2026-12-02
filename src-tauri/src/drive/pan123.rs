@@ -25,8 +25,8 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::{
-    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, UploadCtx,
-    UploadProgress, public_url, share_session,
+    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, ShareRecord,
+    UploadCtx, UploadProgress, format_unix, public_url, share_session,
 };
 use crate::error::{AppError, Result};
 use crate::secrets::Credentials;
@@ -814,6 +814,80 @@ impl Drive for Pan123 {
         Err(AppError::Api("转存仍在后台进行，请稍后刷新查看结果".into()))
     }
 
+    /// 我创建的分享。123 的分享管理端点没有公开文档：按候选顺序探测，
+    /// 我创建的分享。已按网页版抓包校准（2026-11-29）：
+    /// GET /b/api/share/list?driveId=0&limit=500&next=0&orderBy=fileId&orderDirection=desc
+    /// &SearchData=&event=shareListFile，next 是游标（data.Next 续传）
+    async fn list_my_shares(&self) -> Result<Vec<ShareRecord>> {
+        let mut records = Vec::new();
+        let mut next = "0".to_owned();
+        let mut pager = super::Pager::new();
+        loop {
+            let page: Value = self
+                .get_json(
+                    &format!("{API}/b/api/share/list"),
+                    "/b/api/share/list",
+                    &[
+                        ("driveId", "0"),
+                        ("limit", "500"),
+                        ("next", next.as_str()),
+                        ("orderBy", "fileId"),
+                        ("orderDirection", "desc"),
+                        ("SearchData", ""),
+                        ("event", "shareListFile"),
+                    ],
+                )
+                .await?;
+            let data = page.get("data").cloned().unwrap_or_else(|| page.clone());
+            let empty = Vec::new();
+            let list = ["list", "shareList", "recordList", "items"]
+                .iter()
+                .find_map(|k| data.get(*k).and_then(Value::as_array))
+                .unwrap_or(&empty);
+            records.extend(list.iter().filter_map(parse_pan123_share));
+            let next_raw = data
+                .get("Next")
+                .and_then(Value::as_str)
+                .or_else(|| data.get("next").and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_owned();
+            pager.advance(&next_raw)?;
+            next = next_raw;
+            if next.is_empty() || list.is_empty() {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
+    /// 取消分享。已按网页版抓包校准：POST /b/api/share/delete，
+    /// body {"driveId":0,"shareInfoList":[{"shareId":…}],"isPayShare":0,
+    /// "event":"shareCancel","operatePlace":2}，shareInfoList 支持批量
+    async fn cancel_shares(&self, share_ids: &[String]) -> Result<()> {
+        if share_ids.is_empty() {
+            return Ok(());
+        }
+        let share_info_list: Vec<Value> = share_ids
+            .iter()
+            .filter_map(|s| s.parse::<i64>().ok())
+            .map(|id| json!({ "shareId": id }))
+            .collect();
+        let _: Value = self
+            .post_json(
+                &format!("{API}/b/api/share/delete"),
+                "/b/api/share/delete",
+                json!({
+                    "driveId": 0,
+                    "shareInfoList": share_info_list,
+                    "isPayShare": 0,
+                    "event": "shareCancel",
+                    "operatePlace": 2,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// 分享文件取下载直链（登录态，android 平台头，签名 path 带 /b）
     async fn share_download_link(&self, session: &str, fid: &str) -> Result<ShareDownload> {
         let s: ShareSession = share_session(session)?;
@@ -1464,6 +1538,35 @@ impl ShareCreateData {
 
 fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// 分享条目防御式解析：123 各接口字段名不统一（B-api 常用 PascalCase），逐字段回退
+fn parse_pan123_share(entry: &Value) -> Option<ShareRecord> {
+    let share_id = ["ShareId", "ShareID", "shareID", "shareId", "id", "shareNo"]
+        .iter()
+        .find_map(|k| match entry.get(*k) {
+            Some(Value::Number(n)) => n.as_i64().map(|i| i.to_string()),
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        })
+        .filter(|s| s != "0")?;
+    let title = ["ShareName", "Name", "Title", "shareName", "name", "title", "shareTitle", "desc"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .unwrap_or_default();
+    let created = ["ShareStartTime", "CreateTime", "ctime", "createTime", "createdAt", "gmtCreate"]
+        .iter()
+        .find_map(|k| match entry.get(*k) {
+            Some(Value::Number(n)) => n.as_i64().and_then(format_unix),
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        });
+    let password = ["SharePwd", "PassCode", "Pwd", "passcode", "pwd", "password"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(ShareRecord { share_id, title: title.to_owned(), url: String::new(), created, expire_days: None, password })
 }
 
 /// 转存任务（copy/save/get 的 data）是否已完成：status 2/3、state success/done、

@@ -173,6 +173,58 @@ fn tools() -> Vec<ToolDef> {
             ),
         ),
         tool(
+            "quota",
+            "查看网盘容量",
+            "列出全部成员网盘的容量与已用空间。",
+            false,
+            false,
+            object(json!({}), &[]),
+        ),
+        tool(
+            "share_list",
+            "查看我的分享",
+            "列出各网盘里已创建的分享链接（分享中心），包含分享 ID 和提取码。",
+            true,
+            false,
+            object(json!({}), &[]),
+        ),
+        tool(
+            "share_cancel",
+            "取消分享",
+            "取消已创建的分享链接，链接立即失效。调用前必须把要取消的清单给用户确认。",
+            true,
+            true,
+            object(
+                json!({
+                    "driveId": { "type": "string", "description": "分享所在的网盘 ID（先用 share_list 查）" },
+                    "shareIds": paths("要取消的分享 ID（share_list 返回的 shareId）"),
+                }),
+                &["driveId", "shareIds"],
+            ),
+        ),
+        tool(
+            "trash_list",
+            "查看回收站",
+            "列出网盘回收站里的文件（名称、fid、删除相关时间）。driveId 不填时列出全部网盘的回收站。",
+            false,
+            false,
+            object(json!({ "driveId": { "type": "string", "description": "网盘 ID（drives 工具返回的 driveId），不填为全部网盘" } }), &[]),
+        ),
+        tool(
+            "trash_restore",
+            "恢复回收站文件",
+            "把回收站里的文件恢复到原位置。调用前必须把要恢复的完整清单给用户确认。",
+            true,
+            false,
+            object(
+                json!({
+                    "driveId": { "type": "string", "description": "网盘 ID" },
+                    "fids": paths("回收站条目的 fid（trash_list 返回）"),
+                }),
+                &["driveId", "fids"],
+            ),
+        ),
+        tool(
             "write_text",
             "写入文本文件",
             "把文本内容保存成文件（最多 1 MB），例如笔记、清单、字幕。路径放在根目录（如 /笔记.md）时按负载均衡策略自动挑网盘。已存在同名文件时默认失败，overwrite 为 true 才覆盖。",
@@ -702,7 +754,7 @@ impl Ctx<'_> {
                 let paths = paths_arg(args, "paths")?;
                 let dst = str_arg(args, "dst")?;
                 let op = if name == "move" { Op::Move } else { Op::Copy };
-                hub.transfer(op, &paths, &dst).await?;
+                hub.transfer(op, &paths, dst).await?;
                 Ok(json!({ "done": paths, "dst": normalize(dst)? }))
             }
             "delete" => {
@@ -716,6 +768,21 @@ impl Ctx<'_> {
                     password: opt_str(args, "password").map(str::to_owned),
                 };
                 to_json(hub.share(&paths_arg(args, "paths")?, options).await?)
+            }
+            "quota" => Ok(self.hub.quota().await?),
+            "share_list" => Ok(self.hub.share_list().await?),
+            "share_cancel" => {
+                let drive_id = str_arg(args, "driveId")?;
+                let share_ids = paths_arg(args, "shareIds")?;
+                self.hub.share_cancel(drive_id, &share_ids).await?;
+                Ok(json!({ "canceled": share_ids, "note": "链接已失效" }))
+            }
+            "trash_list" => Ok(self.hub.trash_list(opt_str(args, "driveId")).await?),
+            "trash_restore" => {
+                let drive_id = str_arg(args, "driveId")?;
+                let fids = paths_arg(args, "fids")?;
+                self.hub.trash_restore(drive_id, &fids).await?;
+                Ok(json!({ "restored": fids, "note": "已恢复到原位置" }))
             }
             "write_text" => {
                 let content = str_arg(args, "content")?;

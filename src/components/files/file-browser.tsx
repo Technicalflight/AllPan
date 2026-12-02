@@ -84,7 +84,7 @@ import { SHORTCUTS } from "@/lib/shortcuts";
 import { compareFiles, SORT_LABELS, type SortKey, type SortState } from "@/lib/sort-files";
 import { cn } from "@/lib/utils";
 import { uniqueName, validateName } from "@/lib/validate";
-import { useAppStore } from "@/store/app-store";
+import { useAppState, useAppActions } from "@/store/app-store";
 import type { DriveAccount, DriveFile, ViewMode } from "@/types/drive";
 
 interface Crumb {
@@ -116,8 +116,9 @@ interface SearchState {
 }
 
 export function FileBrowser({ drive }: { drive: DriveAccount }) {
-  const store = useAppStore();
-  const { settings } = store.state;
+  const state = useAppState();
+  const store = useAppActions();
+  const { settings } = state;
   const viewMode = settings.viewMode;
   const [path, setPath] = useState<Crumb[]>([{ fid: drive.rootFid, name: drive.name }]);
   const [query, setQuery] = useState("");
@@ -151,7 +152,7 @@ export function FileBrowser({ drive }: { drive: DriveAccount }) {
 
   const current = path[path.length - 1];
   const { loadChildren, refreshQuota } = store;
-  const cached = store.listChildren(drive.id, current.fid);
+  const cached = state.listChildren(drive.id, current.fid);
   const children = cached ?? NO_FILES;
 
   const files = useMemo(() => {
@@ -222,6 +223,15 @@ export function FileBrowser({ drive }: { drive: DriveAccount }) {
 
   async function transferTo(mode: PickMode, targets: DriveFile[], target: FolderTarget) {
     const fids = targets.map((f) => f.fid);
+    if (mode === "copy" && target.driveId !== drive.id) {
+      // 跨盘转存走传输队列（下载到本地暂存再上传），入队即返回
+      const tasks = await api.addCrossTransfer(drive.id, target.driveId, target.fid, targets);
+      selection.clear();
+      toast.success(`已加入跨盘转存队列（${tasks.length} 项）→「${target.name}」`, {
+        description: "在传输列表查看进度；支持秒传的网盘会零流量直传",
+      });
+      return;
+    }
     if (mode === "move") await store.moveFiles(drive.id, current.fid, fids, target.fid);
     else await store.copyFiles(drive.id, fids, target.fid);
     selection.clear();
@@ -603,10 +613,11 @@ export function FileBrowser({ drive }: { drive: DriveAccount }) {
     selection.clear();
   }
 
-  const viewProps: FileViewProps = {
-    files,
-    selected: selection.selected,
-    cursor: selection.cursor,
+  // 行组件 memo 化的前提：回调引用稳定。闭包本身每次渲染都换新（依赖
+  // selection/搜索/目录状态），用 latest-ref 壳固定身份、内部始终调到最新闭包，
+  // 行为与逐次重建完全一致
+  const viewCallbacksRef = useRef<Partial<FileViewProps>>({});
+  viewCallbacksRef.current = {
     onItemClick: (file, e) => selection.click(file.fid, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey }),
     onToggle: selection.toggle,
     onActivate: activate,
@@ -620,6 +631,21 @@ export function FileBrowser({ drive }: { drive: DriveAccount }) {
         </DropdownMenuContent>
       </DropdownMenu>
     ),
+  };
+  const viewCallbacks = useMemo(
+    () => ({
+      onItemClick: (file: DriveFile, e: ReactMouseEvent) => viewCallbacksRef.current.onItemClick?.(file, e),
+      onToggle: (fid: string, checked: boolean) => viewCallbacksRef.current.onToggle?.(fid, checked),
+      onActivate: (file: DriveFile) => viewCallbacksRef.current.onActivate?.(file),
+      renderActions: (file: DriveFile) => viewCallbacksRef.current.renderActions?.(file),
+    }),
+    [],
+  );
+  const viewProps: FileViewProps = {
+    files,
+    selected: selection.selected,
+    cursor: selection.cursor,
+    ...viewCallbacks,
   };
 
   let content: ReactNode;

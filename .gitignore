@@ -16,6 +16,9 @@ dist-ssr
 _ref/
 .mimosa/
 
+# Local session recovery notes (not for public repo)
+RECOVERY-CT.md
+
 # Editor directories and files
 .vscode/
 .idea

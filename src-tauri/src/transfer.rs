@@ -110,6 +110,8 @@ const INTERRUPTED: &str = "下载连接中断";
 pub enum Direction {
     Download,
     Upload,
+    /// 跨盘转存：先下载到本地暂存区再传到目标盘
+    Cross,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +142,9 @@ pub struct TransferTask {
     /// 上传的目标目录，完成后前端据此刷新
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_fid: Option<String>,
+    /// 跨盘转存的源网盘名，前端展示「从 XX 盘」徽标
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_name: Option<String>,
     /// 上传前正在计算校验值，此时 transferred 是已校验的字节数
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     hashing: bool,
@@ -181,6 +186,22 @@ enum Spec {
         #[serde(default)]
         resume: Option<Value>,
     },
+    /// 跨盘转存：源盘文件 → 本地暂存 → 目标盘。staging 里的完整文件意味着
+    /// 下载段已完成（.part 成功改名），重试时跳过下载直接续传上传段
+    Cross {
+        source_drive: String,
+        source_fid: String,
+        target_drive: String,
+        target_parent_fid: String,
+        name: String,
+        staging: PathBuf,
+        /// 下载段的分段进度（暂存文件即下载的 dest）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        segments: Option<Vec<Segment>>,
+        /// 上传段的续传信息
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<Value>,
+    },
 }
 
 impl Spec {
@@ -188,6 +209,7 @@ impl Spec {
         match self {
             Self::Download { dest, .. } => dest,
             Self::Upload { src, .. } => src,
+            Self::Cross { staging, .. } => staging,
         }
     }
 }
@@ -248,6 +270,8 @@ struct NewTask {
     label: String,
     size: u64,
     parent_fid: Option<String>,
+    /// 跨盘转存时显示的源网盘名
+    source_name: Option<String>,
     spec: Spec,
 }
 
@@ -285,6 +309,8 @@ pub struct TransferManager {
     base_speed_kb: std::sync::atomic::AtomicU64,
     /// 限速时段配置：Some 时按时段动态切换令牌桶速率
     speed_window: std::sync::Mutex<Option<SpeedWindow>>,
+    /// 传输完成/失败时 POST 的 webhook 地址（wpush.cn / Server酱 等）；空 = 关闭
+    webhook: std::sync::Mutex<String>,
     file: PathBuf,
     /// 有未保存的改动；进度更新不算，状态变化和续传信息才算
     dirty: AtomicBool,
@@ -313,6 +339,7 @@ impl TransferManager {
         Ok(Self {
             base_speed_kb: std::sync::atomic::AtomicU64::new(0),
             speed_window: std::sync::Mutex::new(None),
+            webhook: std::sync::Mutex::new(String::new()),
             app,
             http,
             lan_http,
@@ -321,6 +348,49 @@ impl TransferManager {
             dirty: AtomicBool::new(false),
             inner: Mutex::new(Inner { entries, max_concurrent: DEFAULT_CONCURRENT, connections: DEFAULT_CONNECTIONS }),
         })
+    }
+
+    /// 设置事件推送地址（传输完成/失败时 POST JSON）；空串关闭。
+    /// URL 在设置时校验：只接受 http/https 且指向公网（webhook 地址会被
+    /// 本服务主动请求，不能变成内网探测跳板）
+    pub fn set_webhook(&self, url: String) {
+        let url = url.trim().to_owned();
+        let checked = if url.is_empty() {
+            String::new()
+        } else {
+            match crate::drive::public_url(&url) {
+                Ok(()) => url,
+                Err(e) => {
+                    eprintln!("[allpan] webhook 地址被拒绝：{e}");
+                    return;
+                }
+            }
+        };
+        *self.webhook.lock().expect("webhook lock") = checked;
+    }
+
+    /// 任务终态时推 webhook；失败静默（推送是尽力而为的通知通道）
+    fn notify_webhook(&self, task: &TransferTask) {
+        let url = self.webhook.lock().expect("webhook lock").clone();
+        if url.is_empty() || (task.status != Status::Done && task.status != Status::Failed) {
+            return;
+        }
+        let event = if task.status == Status::Done { "transfer_done" } else { "transfer_failed" };
+        let payload = serde_json::json!({
+            "event": event,
+            "name": task.name,
+            "driveId": task.drive_id,
+            "direction": task.direction,
+            "size": task.size,
+            "error": task.error,
+            "at": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        });
+        let request = self.http.post(&url).json(&payload);
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = request.send().await {
+                eprintln!("[allpan] webhook 推送失败：{e}");
+            }
+        });
     }
 
     /// 启动后台保存
@@ -439,9 +509,21 @@ impl TransferManager {
                 .download_dir()
                 .map_err(|e| AppError::Internal(format!("找不到系统下载目录：{e}")))?,
         };
+        // 纵深防御：dir 来自前端字符串。文件名层已有 sanitize，这里挡目录层——
+        // 相对路径或含 .. 的路径一律拒绝，被攻破的渲染进程不能把文件写进任意目录
+        if !root.is_absolute() || root.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(AppError::Invalid("下载目录必须是绝对路径".into()));
+        }
         fs::create_dir_all(&root).await?;
         let drive = self.app.state::<DriveManager>().drive(drive_id).await?;
 
+        // 占用检查必须和入队原子：下面的快照与 enqueue 之间隔着 collect_dir 的
+        // 网络等待，并发两次添加同一文件会各自快照、拿到相同 dest，两个任务
+        // 并发写同一个 .allpan.part 互相覆盖。用 tokio Mutex（跨 await 安全）
+        // 串行化整个「快照→展开→入队」流程；添加下载是用户手动触发的低频
+        // 操作，串行没有体验代价。
+        static DOWNLOAD_RESERVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _reserve = DOWNLOAD_RESERVE.lock().await;
         // 本批次和队列中未完成的下载占用的路径，避免两个任务写同一个文件
         let mut reserved: HashSet<PathBuf> = self
             .lock()
@@ -450,7 +532,7 @@ impl TransferManager {
             .filter(|e| e.task.status != Status::Done)
             .filter_map(|e| match &e.spec {
                 Spec::Download { dest, .. } => Some(dest.clone()),
-                Spec::Upload { .. } => None,
+                Spec::Upload { .. } | Spec::Cross { .. } => None,
             })
             .collect();
         let mut pending = Vec::new();
@@ -471,6 +553,7 @@ impl TransferManager {
                 label: p.dest.strip_prefix(&root).unwrap_or(&p.dest).to_string_lossy().into_owned(),
                 size: p.size,
                 parent_fid: None,
+                source_name: None,
                 spec: Spec::Download { fid: p.fid, dest: p.dest, segments: None, share: share.clone() },
             })
             .collect();
@@ -508,6 +591,7 @@ impl TransferManager {
                     let direction = match item.spec {
                         Spec::Download { .. } => Direction::Download,
                         Spec::Upload { .. } => Direction::Upload,
+                        Spec::Cross { .. } => Direction::Cross,
                     };
                     let task = TransferTask {
                         id: Uuid::new_v4().to_string(),
@@ -520,6 +604,7 @@ impl TransferManager {
                         status: Status::Waiting,
                         path: item.spec.local_path().to_string_lossy().into_owned(),
                         parent_fid: item.parent_fid,
+                        source_name: item.source_name,
                         hashing: false,
                         error: None,
                         finished_at: None,
@@ -591,6 +676,12 @@ impl TransferManager {
             (None, Spec::Download { dest, .. }) if entry.task.status != Status::Done => {
                 let _ = fs::remove_file(part_path(dest)).await;
             }
+            // 跨盘任务没有落地的本地文件，暂存文件直接删（下载段没完成时完整文件不存在，
+            // 只删 .part；完成了就是整个暂存文件）
+            (None, Spec::Cross { staging, .. }) if entry.task.status != Status::Done => {
+                let _ = fs::remove_file(staging).await;
+                let _ = fs::remove_file(part_path(staging)).await;
+            }
             _ => {}
         }
         Ok(())
@@ -661,10 +752,14 @@ impl TransferManager {
             Spec::Upload { src, parent_fid, name, resume } => {
                 self.upload(&job, src, parent_fid, name, resume.clone()).await.map(|()| None)
             }
+            Spec::Cross { segments, resume, .. } => {
+                self.cross(&job, segments.clone(), resume.clone()).await.map(|()| None)
+            }
         };
         // 下载成功时 .part 已经改名成正式文件；如果任务恰好在这之后、拿锁之前被移除，
         // 下面清理时要删的是这个文件，而不是已经不存在的 .part
         let saved_path = result.as_ref().ok().and_then(Clone::clone);
+        let mut cleanup_staging = None;
         let finished = {
             let mut inner = self.lock();
             inner.entries.iter_mut().find(|e| e.task.id == job.id).map(|entry| {
@@ -683,6 +778,11 @@ impl TransferManager {
                                 *segments = None;
                             }
                             (Spec::Upload { resume, .. }, _) => *resume = None,
+                            // 跨盘完成：上传段的续传信息作废，暂存文件在锁外删（不能跨 await 持锁）
+                            (Spec::Cross { resume, staging, .. }, _) => {
+                                *resume = None;
+                                cleanup_staging = Some(staging.clone());
+                            }
                             _ => {}
                         }
                     }
@@ -697,20 +797,32 @@ impl TransferManager {
             })
         };
         self.changed();
+        if let Some(staging) = cleanup_staging {
+            let _ = fs::remove_file(&staging).await;
+            let _ = fs::remove_file(part_path(&staging)).await;
+        }
         match finished {
             Some(task) => {
                 if task.status == Status::Failed {
                     eprintln!("[allpan] 传输失败 {}：{}", task.name, task.error.as_deref().unwrap_or(""));
                 }
                 self.emit(&task);
+                self.notify_webhook(&task);
             }
             // 任务在传输中被移除：用户要的是不保留这次下载，连同刚完成的文件一起删
             None => {
-                if let Spec::Download { dest, .. } = &job.spec {
-                    let _ = fs::remove_file(part_path(dest)).await;
-                    if let Some(path) = &saved_path {
-                        let _ = fs::remove_file(path).await;
+                match &job.spec {
+                    Spec::Download { dest, .. } => {
+                        let _ = fs::remove_file(part_path(dest)).await;
                     }
+                    Spec::Cross { staging, .. } => {
+                        let _ = fs::remove_file(staging).await;
+                        let _ = fs::remove_file(part_path(staging)).await;
+                    }
+                    _ => {}
+                }
+                if let Some(path) = &saved_path {
+                    let _ = fs::remove_file(path).await;
                 }
             }
         }
@@ -773,23 +885,32 @@ impl TransferManager {
                 });
             }
             UploadProgress::Uploading(n) => {
+                // 按流帧上报的驱动（光鸭 BytesCodec 8KB/帧）不加节流时，20MB/s
+                // 上传会每秒 emit 两千多次全量任务 JSON 到前端。与下载路径同款
+                // 500ms 节流；完成态由 finish 路径置 transferred=size 保证准确
                 let now = Instant::now();
-                let speed = {
+                let (due, speed) = {
                     let mut mark = mark.lock().expect("mark lock");
-                    let speed = match *mark {
+                    let (due, speed) = match *mark {
                         Some((at, prev)) if n > prev => {
-                            ((n - prev) as f64 / now.duration_since(at).as_secs_f64().max(0.001)) as u64
+                            let elapsed = now.duration_since(at);
+                            let speed = ((n - prev) as f64 / elapsed.as_secs_f64().max(0.001)) as u64;
+                            (elapsed >= PROGRESS_INTERVAL, speed)
                         }
-                        _ => 0,
+                        _ => (true, 0),
                     };
-                    *mark = Some((now, n));
-                    speed
+                    if due {
+                        *mark = Some((now, n));
+                    }
+                    (due, speed)
                 };
-                me.update(&id, |t| {
-                    t.hashing = false;
-                    t.transferred = n;
-                    t.speed = speed;
-                });
+                if due {
+                    me.update(&id, |t| {
+                        t.hashing = false;
+                        t.transferred = n;
+                        t.speed = speed;
+                    });
+                }
             }
         })
     }
@@ -798,13 +919,86 @@ impl TransferManager {
         let me = Arc::clone(self);
         let id = id.to_owned();
         Arc::new(move |state| {
-            if let Some(entry) = me.lock().entries.iter_mut().find(|e| e.task.id == id)
-                && let Spec::Upload { resume, .. } = &mut entry.spec
-            {
-                *resume = state;
+            if let Some(entry) = me.lock().entries.iter_mut().find(|e| e.task.id == id) {
+                match &mut entry.spec {
+                    Spec::Upload { resume, .. } => *resume = state,
+                    Spec::Cross { resume, .. } => *resume = state,
+                    _ => {}
+                }
             }
             me.changed();
         })
+    }
+
+    /// 跨盘转存任务主体：下载段（源盘 → 本地暂存）→ 上传段（暂存 → 目标盘）。
+    /// 两段分别复用 download/upload 的分段、限速、进度和续传机制：
+    /// 下载段的 dest 就是暂存文件；上传段沿用 resume/checkpoint。
+    /// 暂存文件完整存在时跳过下载段——上次上传段中断的重试直接从上传开始。
+    async fn cross(self: &Arc<Self>, job: &Job, saved: Option<Vec<Segment>>, resume: Option<Value>) -> Result<()> {
+        let Spec::Cross { source_drive, source_fid, target_drive, target_parent_fid, name, staging, .. } = &job.spec
+        else {
+            return Err(AppError::Internal("任务类型不是跨盘转存".into()));
+        };
+        // 暂存文件的长度对得上任务大小 ⇒ 下载段之前已完成（.part 成功改名才会有暂存文件）
+        let staged_len = fs::metadata(staging).await.ok().map(|m| m.len());
+        let complete = match staged_len {
+            Some(len) if len > 0 => Some(len) == self.known_size(&job.id),
+            // 0 字节文件下载完就是 0 长度的暂存文件
+            Some(_) => self.known_size(&job.id) == Some(0),
+            None => false,
+        };
+        if staged_len.is_some() && !complete {
+            let _ = fs::remove_file(staging).await;
+            let _ = fs::remove_file(part_path(staging)).await;
+        }
+        if !complete {
+            let src_job =
+                Job { id: job.id.clone(), drive_id: source_drive.clone(), spec: job.spec.clone(), token: job.token.clone() };
+            self.download(&src_job, source_fid, staging, saved, None).await?;
+        }
+        // 支持秒传的网盘（夸克/123/光鸭等对本地文件算哈希后直传）会自动命中秒传，
+        // 上传段零流量；不支持的就老实传
+        let dst_job =
+            Job { id: job.id.clone(), drive_id: target_drive.clone(), spec: job.spec.clone(), token: job.token.clone() };
+        self.upload(&dst_job, staging, target_parent_fid, name, resume).await
+    }
+
+    /// 跨盘转存：把 A 盘的文件/文件夹复制到 B 盘指定目录。文件夹结构先在目标盘建好
+    /// （ensure_folder 同名合并），文件逐个入队走「下载到本地暂存 → 上传」中继。
+    /// 任务挂在目标盘名下，完成后前端刷新目标目录
+    pub async fn add_cross_transfers(
+        self: &Arc<Self>,
+        source_drive_id: &str,
+        target_drive_id: &str,
+        target_parent_fid: &str,
+        items: Vec<DownloadItem>,
+    ) -> Result<Vec<TransferTask>> {
+        let manager = self.app.state::<DriveManager>();
+        let source = manager.drive(source_drive_id).await?;
+        let target = manager.drive(target_drive_id).await?;
+        let source_name = manager.list().into_iter().find(|a| a.id == source_drive_id).map(|a| a.name);
+
+        let staging_root = self.file.parent().expect("transfers.json 必有父目录").join("cross-staging");
+        fs::create_dir_all(&staging_root).await?;
+        let ctx = CrossContext {
+            source: source.as_ref(),
+            target: target.as_ref(),
+            source_drive_id,
+            target_drive_id,
+            source_name: source_name.as_deref(),
+            staging_root: &staging_root,
+        };
+
+        let mut tasks = Vec::new();
+        for item in items {
+            if item.is_dir {
+                let target_fid = target.ensure_folder(target_parent_fid, &sanitize(&item.name)).await?;
+                collect_cross(&ctx, item.fid, item.name, target_fid, &mut tasks).await?;
+            } else {
+                tasks.push(cross_task(&ctx, target_parent_fid, &item.name, &item.name, item.fid, item.size.unwrap_or(0)));
+            }
+        }
+        Ok(self.enqueue(target_drive_id, tasks))
     }
 
     /// 返回最终保存的路径（目标被占用时会自动改名）；share 为分享会话时下载的是别人分享的文件
@@ -1138,10 +1332,12 @@ impl TransferManager {
     }
 
     fn save_segments(&self, id: &str, saved: Vec<Segment>) {
-        if let Some(entry) = self.lock().entries.iter_mut().find(|e| e.task.id == id)
-            && let Spec::Download { segments, .. } = &mut entry.spec
-        {
-            *segments = Some(saved);
+        if let Some(entry) = self.lock().entries.iter_mut().find(|e| e.task.id == id) {
+            match &mut entry.spec {
+                Spec::Download { segments, .. } => *segments = Some(saved),
+                Spec::Cross { segments, .. } => *segments = Some(saved),
+                _ => {}
+            }
         }
         self.changed();
     }
@@ -1285,6 +1481,64 @@ async fn collect_dir(
     Ok(())
 }
 
+/// 跨盘展开/入队共用的环境；两段驱动实例与源盘名整批共享
+struct CrossContext<'a> {
+    source: &'a dyn Drive,
+    target: &'a dyn Drive,
+    source_drive_id: &'a str,
+    target_drive_id: &'a str,
+    source_name: Option<&'a str>,
+    staging_root: &'a Path,
+}
+
+/// 递归展开源盘文件夹：目标盘按同结构建目录（ensure_folder 同名合并），文件生成跨盘任务。
+/// 显式栈代替递归，防超深目录爆栈（与 collect_dir 同款）
+async fn collect_cross(
+    ctx: &CrossContext<'_>,
+    src_fid: String,
+    rel: String,
+    target_fid: String,
+    out: &mut Vec<NewTask>,
+) -> Result<()> {
+    let mut stack = vec![(src_fid, rel, target_fid)];
+    while let Some((src_fid, rel, target_fid)) = stack.pop() {
+        let children = ctx.source.list(&src_fid).await?;
+        for child in children {
+            let child_rel = format!("{rel}/{}", child.name);
+            if child.is_dir {
+                let sub = ctx.target.ensure_folder(&target_fid, &sanitize(&child.name)).await?;
+                stack.push((child.fid, child_rel, sub));
+            } else {
+                let name = child.name.clone();
+                out.push(cross_task(ctx, &target_fid, &child_rel, &name, child.fid, child.size.unwrap_or(0)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 单个跨盘任务；label 用相对路径区分同名文件，name 只取末段（目标盘里的文件名）
+fn cross_task(ctx: &CrossContext<'_>, target_parent_fid: &str, label: &str, name: &str, fid: String, size: u64) -> NewTask {
+    NewTask {
+        label: label.to_owned(),
+        size,
+        parent_fid: Some(target_parent_fid.to_owned()),
+        source_name: ctx.source_name.map(str::to_owned),
+        spec: Spec::Cross {
+            source_drive: ctx.source_drive_id.to_owned(),
+            source_fid: fid,
+            target_drive: ctx.target_drive_id.to_owned(),
+            target_parent_fid: target_parent_fid.to_owned(),
+            name: name.to_owned(),
+            staging: ctx
+                .staging_root
+                .join(format!("{}-{}", &Uuid::new_v4().simple().to_string()[..8], sanitize(name))),
+            segments: None,
+            resume: None,
+        },
+    }
+}
+
 async fn collect_local_dir(drive: &dyn Drive, parent_fid: &str, dir: PathBuf, out: &mut Vec<NewTask>) -> Result<()> {
     let label = local_name(&dir)?;
     let mut stack = vec![(dir, parent_fid.to_owned(), label)];
@@ -1312,6 +1566,7 @@ fn upload_item(src: PathBuf, parent_fid: &str, name: String, label: String, size
         label,
         size,
         parent_fid: Some(parent_fid.to_owned()),
+        source_name: None,
         spec: Spec::Upload { src, parent_fid: parent_fid.to_owned(), name, resume: None },
     }
 }

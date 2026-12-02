@@ -51,12 +51,17 @@ pub fn hint_when_missing() {
 /// 公网 IP 过滤器拒绝；带 resolver 的客户端按 detect() 自行二选一
 pub fn apply(builder: ClientBuilder) -> ClientBuilder {
     match detect() {
-        Some(url) => {
-            eprintln!("[allpan] 国际网盘请求将经由代理 {url}");
-            builder
-                .proxy(reqwest::Proxy::all(&url).expect("代理地址合法"))
-                .connect_timeout(Duration::from_secs(15))
-        }
+        Some(url) => match reqwest::Proxy::all(&url) {
+            Ok(proxy) => {
+                eprintln!("[allpan] 国际网盘请求将经由代理 {url}");
+                builder.proxy(proxy).connect_timeout(Duration::from_secs(15))
+            }
+            Err(e) => {
+                // 注册表畸形串已在 normalize 拦截，这里兜底走直连而不是 panic
+                eprintln!("[allpan] 代理地址无效（{e}），改走直连");
+                builder
+            }
+        },
         None => builder,
     }
 }
@@ -96,20 +101,31 @@ impl SwitchingClient {
                 let mut guard = self.proxied.lock().expect("proxied lock");
                 // 代理地址变了（如系统代理端口被改）就重建
                 if guard.as_ref().map(|(u, _)| u != &url).unwrap_or(true) {
-                    let mut builder = Client::builder()
-                        .proxy(reqwest::Proxy::all(&url).expect("代理地址合法"))
-                        .connect_timeout(Duration::from_secs(15))
-                        .timeout(Duration::from_secs(60));
-                    if self.force_http1 {
-                        builder = builder.http1_only();
-                    }
-                    let client = builder.build().expect("带代理客户端构建不会失败");
+                    let client = match Self::build_proxied(&url, self.force_http1) {
+                        Ok(client) => client,
+                        Err(e) => {
+                            // 构建失败走直连，绝不能 panic——锁中毒会让这个账号永久不可用
+                            eprintln!("[allpan] 带代理客户端构建失败（{e}），改走直连");
+                            return self.direct.clone();
+                        }
+                    };
                     *guard = Some((url, client));
                 }
                 guard.as_ref().expect("just set").1.clone()
             }
             None => self.direct.clone(),
         }
+    }
+
+    fn build_proxied(url: &str, force_http1: bool) -> crate::error::Result<Client> {
+        let mut builder = Client::builder()
+            .proxy(reqwest::Proxy::all(url)?)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60));
+        if force_http1 {
+            builder = builder.http1_only();
+        }
+        builder.build().map_err(Into::into)
     }
 }
 
@@ -191,13 +207,27 @@ fn registry_proxy() -> Option<String> {
     None
 }
 
+/// 能交给 reqwest::Proxy::all 的合法代理地址（scheme 受限 + host 非空）。
+/// 注册表值是用户配置：畸形串若原样放行，Proxy::all 解析失败会把
+/// expect 变成 panic + 锁中毒
+#[cfg(windows)]
+fn valid_proxy_url(s: &str) -> bool {
+    const SCHEMES: [&str; 6] =
+        ["http://", "https://", "socks4://", "socks4a://", "socks5://", "socks5h://"];
+    SCHEMES.iter().any(|p| s.starts_with(p))
+        && reqwest::Url::parse(s)
+            .map(|u| u.host_str().is_some_and(|h| !h.trim().is_empty()))
+            .unwrap_or(false)
+}
+
 /// ProxyServer 三种形态归一：
 /// "host:port" | "http=..;https=..;socks=.." | 带.scheme 的直接用
 #[cfg(windows)]
 fn normalize(server: &str) -> Option<String> {
     let server = server.trim();
     if server.contains("://") {
-        return Some(server.to_owned());
+        // 带 scheme 的原样用，但必须合法
+        return valid_proxy_url(server).then(|| server.to_owned());
     }
     if server.contains('=') {
         // per-protocol："http=host:port;https=host:port;socks=host:port"
@@ -213,11 +243,14 @@ fn normalize(server: &str) -> Option<String> {
         }
         return http
             .map(|addr| format!("http://{addr}"))
-            .or_else(|| socks.map(|addr| format!("socks5://{addr}")));
+            .or_else(|| socks.map(|addr| format!("socks5://{addr}")))
+            .filter(|s| valid_proxy_url(s));
     }
     // 全局形："host:port" 或 "host:port;host:port"（第二个是 https）
     let first = server.split(';').next().unwrap_or(server).trim();
-    (!first.is_empty()).then(|| format!("http://{first}"))
+    (!first.is_empty())
+        .then(|| format!("http://{first}"))
+        .filter(|s| valid_proxy_url(s))
 }
 
 /// 兜底探测缓存：(探测时刻, 结果)。TTL 内复用，过期重探——
@@ -225,15 +258,30 @@ fn normalize(server: &str) -> Option<String> {
 static FALLBACK: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
 
 fn fallback_port() -> Option<String> {
-    let mut guard = FALLBACK.lock().expect("fallback lock");
-    // TTL 内复用上次探测结果；过期重探——代理开关变化最多延迟 TTL 被感知
-    if let Some((at, Some(cached))) = guard.clone() {
-        if at.elapsed() < FALLBACK_TTL {
-            return Some(cached);
+    let cached = {
+        let guard = FALLBACK.lock().expect("fallback lock");
+        // TTL 内复用上次探测结果。None 同样缓存：直连是常态，不能每个请求都做
+        // 6 次阻塞 TCP 探测（否则无代理时每次请求都在全局锁下串行探测一遍）
+        if let Some((at, cached)) = guard.as_ref() {
+            if at.elapsed() < FALLBACK_TTL {
+                return cached.clone();
+            }
+            cached.clone()
+        } else {
+            None
         }
-    }
+    };
+    // 锁外探测：connect_timeout 是阻塞 syscall，不能攥着全局锁做
     let fresh = probe_ports();
-    *guard = Some((Instant::now(), fresh.clone()));
+    // 只在结果变化时提示，避免每个 TTL 周期都刷屏
+    if fresh.is_some() && fresh != cached {
+        let url = fresh.as_deref().expect("checked is_some");
+        eprintln!(
+            "[allpan] 未检测到系统代理；本机 {url} 有代理服务（常见代理端口），\
+             国际网盘请求将自动经由它。设置 ALLPAN_NO_PROXY=1 可关闭此兜底"
+        );
+    }
+    *FALLBACK.lock().expect("fallback lock") = Some((Instant::now(), fresh.clone()));
     fresh
 }
 
@@ -241,12 +289,7 @@ fn probe_ports() -> Option<String> {
     for port in FALLBACK_PORTS {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
-            let url = format!("http://127.0.0.1:{port}");
-            eprintln!(
-                "[allpan] 未检测到系统代理；本机 {url} 有代理服务（常见代理端口），\
-                 国际网盘请求将自动经由它。设置 ALLPAN_NO_PROXY=1 可关闭此兜底"
-            );
-            return Some(url);
+            return Some(format!("http://127.0.0.1:{port}"));
         }
     }
     None
@@ -267,5 +310,9 @@ mod tests {
         assert_eq!(normalize("socks=127.0.0.1:7891").as_deref(), Some("socks5://127.0.0.1:7891"));
         assert_eq!(normalize("http://127.0.0.1:7890").as_deref(), Some("http://127.0.0.1:7890"));
         assert_eq!(normalize(""), None);
+        // 畸形串一律判 None，不让它流到 reqwest::Proxy::all 变 panic
+        assert_eq!(normalize("ftp://1.2.3.4:8080"), None);
+        assert_eq!(normalize("http://"), None);
+        assert_eq!(normalize("http://a=b c"), None);
     }
 }

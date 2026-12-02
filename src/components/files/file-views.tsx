@@ -1,4 +1,4 @@
-import type { MouseEvent, ReactNode } from "react";
+import { memo, type MouseEvent, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
 import { FileTile, fileTypeLabel } from "@/components/common/file-icon";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -19,7 +19,15 @@ export interface FileViewProps {
   renderActions: (file: DriveFile) => ReactNode;
 }
 
-// 复选框、操作菜单等控件不应触发行的选中/打开
+/** 行级回调包：行组件 memo 的前提是这些引用稳定（file-browser 用 latest-ref 壳保证） */
+interface RowCallbacks {
+  onItemClick: (file: DriveFile, e: MouseEvent) => void;
+  onToggle: (fid: string, checked: boolean) => void;
+  onActivate: (file: DriveFile) => void;
+  renderActions: (file: DriveFile) => ReactNode;
+}
+
+// 复选框、操作菜单等控件不应触发行内选中/打开
 const stopPropagation = {
   onClick: (e: MouseEvent) => e.stopPropagation(),
   onDoubleClick: (e: MouseEvent) => e.stopPropagation(),
@@ -44,6 +52,65 @@ function NameButton({ file, onActivate, className }: { file: DriveFile; onActiva
     </button>
   );
 }
+
+// 行组件 memo 化：勾选/选中态只影响变化的两行，其余行不再整列表重渲染
+const ListRow = memo(function ListRow({
+  file,
+  index,
+  isSelected,
+  isCursor,
+  onItemClick,
+  onToggle,
+  onActivate,
+  renderActions,
+}: {
+  file: DriveFile;
+  index: number;
+  isSelected: boolean;
+  isCursor: boolean;
+} & RowCallbacks) {
+  return (
+    <TableRow
+      data-fid={file.fid}
+      data-state={isSelected ? "selected" : undefined}
+      data-cursor={isCursor || undefined}
+      style={{ "--i": index } as React.CSSProperties}
+      className={cn(
+        "group/row motion-enter cursor-default border-0 transition-[background-color,box-shadow] duration-150 hover:bg-muted/60 data-[state=selected]:bg-primary/8 data-[state=selected]:hover:bg-primary/12",
+        // 键盘光标：左侧主色竖条
+        "data-[cursor=true]:shadow-[inset_3px_0_0_var(--primary)]",
+      )}
+      onClick={(e) => onItemClick(file, e)}
+      onDoubleClick={() => onActivate(file)}
+    >
+      <TableCell className="border-b border-border/60 pl-4" {...stopPropagation}>
+        <Checkbox
+          checked={isSelected}
+          onCheckedChange={(checked) => onToggle(file.fid, checked)}
+          aria-label={`选择 ${file.name}`}
+        />
+      </TableCell>
+      <TableCell className="max-w-0 border-b border-border/60 py-1.5">
+        <div className="flex items-center gap-3">
+          <FileTile file={file} />
+          <NameButton file={file} onActivate={() => onActivate(file)} className="text-left" />
+        </div>
+      </TableCell>
+      <TableCell className="border-b border-border/60 text-right text-xs text-muted-foreground tabular-nums">
+        {file.isDir ? "—" : formatSize(file.size)}
+      </TableCell>
+      <TableCell className="border-b border-border/60 text-xs text-muted-foreground tabular-nums">
+        {file.time ?? "—"}
+      </TableCell>
+      <TableCell
+        className="border-b border-border/60 pr-3 opacity-0 transition-opacity group-hover/row:opacity-100 group-data-[state=selected]/row:opacity-100 has-[[data-popup-open]]:opacity-100 focus-within:opacity-100"
+        {...stopPropagation}
+      >
+        {renderActions(file)}
+      </TableCell>
+    </TableRow>
+  );
+});
 
 interface FileListViewProps extends FileViewProps {
   sort: SortState;
@@ -85,51 +152,19 @@ export function FileListView({
         </TableRow>
       </TableHeader>
       <TableBody>
-        {files.map((file, i) => {
-          const isSelected = selected.has(file.fid);
-          return (
-            <TableRow
-              key={file.fid}
-              data-fid={file.fid}
-              data-state={isSelected ? "selected" : undefined}
-              data-cursor={cursor === file.fid || undefined}
-              style={{ "--i": i } as React.CSSProperties}
-              className={cn(
-                "group/row motion-enter cursor-default border-0 transition-[background-color,box-shadow] duration-150 hover:bg-muted/60 data-[state=selected]:bg-primary/8 data-[state=selected]:hover:bg-primary/12",
-                // 键盘光标：左侧主色竖条
-                "data-[cursor=true]:shadow-[inset_3px_0_0_var(--primary)]",
-              )}
-              onClick={(e) => onItemClick(file, e)}
-              onDoubleClick={() => onActivate(file)}
-            >
-              <TableCell className="border-b border-border/60 pl-4" {...stopPropagation}>
-                <Checkbox
-                  checked={isSelected}
-                  onCheckedChange={(checked) => onToggle(file.fid, checked)}
-                  aria-label={`选择 ${file.name}`}
-                />
-              </TableCell>
-              <TableCell className="max-w-0 border-b border-border/60 py-1.5">
-                <div className="flex items-center gap-3">
-                  <FileTile file={file} />
-                  <NameButton file={file} onActivate={() => onActivate(file)} className="text-left" />
-                </div>
-              </TableCell>
-              <TableCell className="border-b border-border/60 text-right text-xs text-muted-foreground tabular-nums">
-                {file.isDir ? "—" : formatSize(file.size)}
-              </TableCell>
-              <TableCell className="border-b border-border/60 text-xs text-muted-foreground tabular-nums">
-                {file.time ?? "—"}
-              </TableCell>
-              <TableCell
-                className="border-b border-border/60 pr-3 opacity-0 transition-opacity group-hover/row:opacity-100 group-data-[state=selected]/row:opacity-100 has-[[data-popup-open]]:opacity-100 focus-within:opacity-100"
-                {...stopPropagation}
-              >
-                {renderActions(file)}
-              </TableCell>
-            </TableRow>
-          );
-        })}
+        {files.map((file, i) => (
+          <ListRow
+            key={file.fid}
+            file={file}
+            index={i}
+            isSelected={selected.has(file.fid)}
+            isCursor={cursor === file.fid}
+            onItemClick={onItemClick}
+            onToggle={onToggle}
+            onActivate={onActivate}
+            renderActions={renderActions}
+          />
+        ))}
       </TableBody>
     </Table>
   );
@@ -174,60 +209,89 @@ function SortHead({
 
 const GRID_CLASS = "grid grid-cols-[repeat(auto-fill,minmax(8.5rem,1fr))] gap-3 p-4";
 
+const GridTile = memo(function GridTile({
+  file,
+  index,
+  isSelected,
+  isCursor,
+  anySelected,
+  onItemClick,
+  onToggle,
+  onActivate,
+  renderActions,
+}: {
+  file: DriveFile;
+  index: number;
+  isSelected: boolean;
+  isCursor: boolean;
+  anySelected: boolean;
+} & RowCallbacks) {
+  return (
+    <div
+      data-fid={file.fid}
+      data-selected={isSelected || undefined}
+      data-cursor={isCursor || undefined}
+      title={`${file.name}\n${fileTypeLabel(file)}`}
+      style={{ "--i": index } as React.CSSProperties}
+      className={cn(
+        "group/card motion-enter relative flex cursor-default flex-col items-center gap-2.5 rounded-xl border bg-card px-3 pt-6 pb-3 text-center shadow-(--shadow-soft) transition-[box-shadow,border-color,background-color,translate,scale] duration-150",
+        "hover:-translate-y-0.5 hover:border-foreground/15 hover:shadow-(--shadow-lift) active:scale-[0.98]",
+        "data-[cursor=true]:ring-2 data-[cursor=true]:ring-ring/40",
+        "data-[selected=true]:border-primary/50 data-[selected=true]:bg-primary/6 data-[selected=true]:ring-1 data-[selected=true]:ring-primary/30",
+      )}
+      onClick={(e) => onItemClick(file, e)}
+      onDoubleClick={() => onActivate(file)}
+    >
+      <div
+        className={cn(
+          "absolute top-2 left-2 opacity-0 transition-opacity group-hover/card:opacity-100",
+          anySelected && "opacity-100",
+        )}
+        {...stopPropagation}
+      >
+        <Checkbox
+          checked={isSelected}
+          onCheckedChange={(checked) => onToggle(file.fid, checked)}
+          aria-label={`选择 ${file.name}`}
+          className="bg-background"
+        />
+      </div>
+      <div
+        className="absolute top-1 right-1 opacity-0 transition-opacity group-hover/card:opacity-100 has-[[data-popup-open]]:opacity-100 focus-within:opacity-100"
+        {...stopPropagation}
+      >
+        {renderActions(file)}
+      </div>
+      <FileTile file={file} size="lg" className="transition-transform duration-200 group-hover/card:scale-105" />
+      <div className="flex w-full min-w-0 flex-col gap-0.5">
+        <NameButton file={file} onActivate={() => onActivate(file)} className="w-full text-[13px] font-medium" />
+        <span className="text-[11px] text-muted-foreground tabular-nums">
+          {file.isDir ? (file.time?.slice(0, 10) ?? "文件夹") : formatSize(file.size)}
+        </span>
+      </div>
+    </div>
+  );
+});
+
 export function FileGridView({ files, selected, cursor, onItemClick, onToggle, onActivate, renderActions }: FileViewProps) {
   const anySelected = files.some((f) => selected.has(f.fid));
 
   return (
     <div data-slot="file-grid" className={GRID_CLASS}>
-      {files.map((file, i) => {
-        const isSelected = selected.has(file.fid);
-        return (
-          <div
-            key={file.fid}
-            data-fid={file.fid}
-            data-selected={isSelected || undefined}
-            data-cursor={cursor === file.fid || undefined}
-            title={`${file.name}\n${fileTypeLabel(file)}`}
-            style={{ "--i": i } as React.CSSProperties}
-            className={cn(
-              "group/card motion-enter relative flex cursor-default flex-col items-center gap-2.5 rounded-xl border bg-card px-3 pt-6 pb-3 text-center shadow-(--shadow-soft) transition-[box-shadow,border-color,background-color,translate,scale] duration-150",
-              "hover:-translate-y-0.5 hover:border-foreground/15 hover:shadow-(--shadow-lift) active:scale-[0.98]",
-              "data-[cursor=true]:ring-2 data-[cursor=true]:ring-ring/40",
-              "data-[selected=true]:border-primary/50 data-[selected=true]:bg-primary/6 data-[selected=true]:ring-1 data-[selected=true]:ring-primary/30",
-            )}
-            onClick={(e) => onItemClick(file, e)}
-            onDoubleClick={() => onActivate(file)}
-          >
-            <div
-              className={cn(
-                "absolute top-2 left-2 opacity-0 transition-opacity group-hover/card:opacity-100",
-                anySelected && "opacity-100",
-              )}
-              {...stopPropagation}
-            >
-              <Checkbox
-                checked={isSelected}
-                onCheckedChange={(checked) => onToggle(file.fid, checked)}
-                aria-label={`选择 ${file.name}`}
-                className="bg-background"
-              />
-            </div>
-            <div
-              className="absolute top-1 right-1 opacity-0 transition-opacity group-hover/card:opacity-100 has-[[data-popup-open]]:opacity-100 focus-within:opacity-100"
-              {...stopPropagation}
-            >
-              {renderActions(file)}
-            </div>
-            <FileTile file={file} size="lg" className="transition-transform duration-200 group-hover/card:scale-105" />
-            <div className="flex w-full min-w-0 flex-col gap-0.5">
-              <NameButton file={file} onActivate={() => onActivate(file)} className="w-full text-[13px] font-medium" />
-              <span className="text-[11px] text-muted-foreground tabular-nums">
-                {file.isDir ? (file.time?.slice(0, 10) ?? "文件夹") : formatSize(file.size)}
-              </span>
-            </div>
-          </div>
-        );
-      })}
+      {files.map((file, i) => (
+        <GridTile
+          key={file.fid}
+          file={file}
+          index={i}
+          isSelected={selected.has(file.fid)}
+          isCursor={cursor === file.fid}
+          anySelected={anySelected}
+          onItemClick={onItemClick}
+          onToggle={onToggle}
+          onActivate={onActivate}
+          renderActions={renderActions}
+        />
+      ))}
     </div>
   );
 }

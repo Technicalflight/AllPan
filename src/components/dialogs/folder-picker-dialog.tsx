@@ -11,14 +11,17 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { errorMessage } from "@/lib/api";
-import { useAppStore } from "@/store/app-store";
+import { useAppState, useAppActions } from "@/store/app-store";
 import type { DriveAccount, DriveFile } from "@/types/drive";
 
 /** save 是把别人分享的文件保存到自己的网盘 */
 export type PickMode = "move" | "copy" | "save";
 
 export interface FolderTarget {
+  /** 目标网盘 id；同盘移动/复制时与 drive.id 一致 */
+  driveId: string;
   fid: string;
   name: string;
 }
@@ -49,14 +52,19 @@ export function FolderPickerDialog(props: FolderPickerDialogProps) {
 }
 
 function Picker({ drive, mode, files, sourceFid, onConfirm, onOpenChange }: FolderPickerDialogProps) {
-  const { listChildren, loadChildren } = useAppStore();
-  const [path, setPath] = useState<FolderTarget[]>([{ fid: drive.rootFid, name: drive.name }]);
+  const { listChildren, drives } = useAppState();
+  const { loadChildren } = useAppActions();
+  // 复制时可以换目标网盘（跨盘转存走传输队列）；移动/保存只在当前盘内
+  const [activeId, setActiveId] = useState(drive.id);
+  const [path, setPath] = useState<FolderTarget[]>([{ driveId: drive.id, fid: drive.rootFid, name: drive.name }]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const current = path[path.length - 1];
-  const children = listChildren(drive.id, current.fid);
+  const children = listChildren(activeId, current.fid);
   const verb = VERB[mode];
+  // 只有一个网盘时选不出去，不显示切换器
+  const canCross = mode === "copy" && drives.length > 1;
 
   const folders = useMemo(
     () => (children ?? []).filter((f) => f.isDir).sort((a, b) => a.name.localeCompare(b.name, "zh-CN")),
@@ -66,16 +74,24 @@ function Picker({ drive, mode, files, sourceFid, onConfirm, onOpenChange }: Fold
   const selected = useMemo(() => new Set(files.filter((f) => f.isDir).map((f) => f.fid)), [files]);
   const alreadyHere = mode === "move" && current.fid === sourceFid;
 
+  // 换目标网盘：路径回到该盘根目录
+  function switchDrive(id: string) {
+    setActiveId(id);
+    const next = drives.find((d) => d.id === id);
+    if (next) setPath([{ driveId: id, fid: next.rootFid, name: next.name }]);
+    setSubmitError(null);
+  }
+
   useEffect(() => {
     let cancelled = false;
     setLoadError(null);
-    loadChildren(drive.id, current.fid).catch((e: unknown) => {
+    loadChildren(activeId, current.fid).catch((e: unknown) => {
       if (!cancelled) setLoadError(errorMessage(e));
     });
     return () => {
       cancelled = true;
     };
-  }, [drive.id, current.fid, loadChildren]);
+  }, [activeId, current.fid, loadChildren]);
 
   function enter(index: number) {
     setPath((p) => p.slice(0, index + 1));
@@ -87,7 +103,7 @@ function Picker({ drive, mode, files, sourceFid, onConfirm, onOpenChange }: Fold
     setSubmitting(true);
     setSubmitError(null);
     try {
-      await onConfirm(current);
+      await onConfirm({ driveId: activeId, fid: current.fid, name: current.name });
       onOpenChange(false);
     } catch (e) {
       setSubmitError(errorMessage(e));
@@ -118,8 +134,8 @@ function Picker({ drive, mode, files, sourceFid, onConfirm, onOpenChange }: Fold
           type="button"
           disabled={blocked || submitting}
           title={blocked ? `不能${verb}到所选文件夹里面` : undefined}
-          onClick={() => {
-            setPath((p) => [...p, { fid: folder.fid, name: folder.name }]);
+            onClick={() => {
+            setPath((p) => [...p, { driveId: activeId, fid: folder.fid, name: folder.name }]);
             setSubmitError(null);
           }}
           className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
@@ -140,8 +156,28 @@ function Picker({ drive, mode, files, sourceFid, onConfirm, onOpenChange }: Fold
     <div className="grid gap-4">
       <DialogHeader>
         <DialogTitle className="pr-6 break-all">{title}</DialogTitle>
-        <DialogDescription>选择目标文件夹，进入后点「{verb}到此处」。</DialogDescription>
+        <DialogDescription>
+          {canCross ? "选择目标网盘和文件夹；跨网盘转存走传输队列，支持断点续传。" : `选择目标文件夹，进入后点「${verb}到此处」。`}
+        </DialogDescription>
       </DialogHeader>
+
+      {canCross && (
+        <div className="flex items-center gap-2 text-sm">
+          <span className="shrink-0 text-muted-foreground">目标网盘</span>
+          <Select value={activeId} onValueChange={(v) => switchDrive(v ?? drive.id)}>
+            <SelectTrigger className="min-w-0 flex-1">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {drives.map((d) => (
+                <SelectItem key={d.id} value={d.id}>
+                  {d.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      )}
 
       <nav className="flex flex-wrap items-center gap-1 text-sm" aria-label="目标位置">
         {path.map((crumb, i) => (

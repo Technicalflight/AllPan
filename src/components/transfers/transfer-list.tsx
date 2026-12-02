@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   ArrowDownToLine,
+  ArrowRightLeft,
   ArrowUpFromLine,
   CircleCheck,
   ExternalLink,
@@ -24,12 +25,14 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api, errorMessage } from "@/lib/api";
 import { formatSize, formatSpeed } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { useAppStore } from "@/store/app-store";
+import { useAppState, useTransfers, useAppActions } from "@/store/app-store";
 import type { TransferTask } from "@/types/drive";
 
 export function TransferList() {
-  const { state, toggleTransfer, removeTransfer, clearDone, pauseAll, resumeAll } = useAppStore();
-  const { transfers, drives } = state;
+  const state = useAppState();
+  const transfers = useTransfers();
+  const { toggleTransfer, removeTransfer, clearDone, pauseAll, resumeAll } = useAppActions();
+  const { drives } = state;
   const active = transfers.filter((t) => t.status !== "done");
   const [currentTab, setCurrentTab] = useState<"active" | "done">("active");
   const [historyFilter, setHistoryFilter] = useState<"all" | TransferTask["direction"]>("all");
@@ -79,6 +82,7 @@ export function TransferList() {
               <ToggleGroupItem value="all">全部</ToggleGroupItem>
               <ToggleGroupItem value="download">下载</ToggleGroupItem>
               <ToggleGroupItem value="upload">上传</ToggleGroupItem>
+              <ToggleGroupItem value="cross">跨盘</ToggleGroupItem>
             </ToggleGroup>
           )}
           {totalSpeed > 0 && (
@@ -122,8 +126,8 @@ export function TransferList() {
                         key={task.id}
                         task={task}
                         driveName={driveName(task.driveId)}
-                        onToggle={() => toggleTransfer(task.id)}
-                        onRemove={() => removeTransfer(task.id)}
+                        onToggle={toggleTransfer}
+                        onRemove={removeTransfer}
                       />
                     ))}
                   </div>
@@ -154,7 +158,9 @@ const BAR_CLASS: Record<TransferTask["status"], string> = {
   done: "bg-success",
 };
 
-function TransferRow({
+// 进度事件每秒多次推送：行组件 memo 化后只有任务本身变化的行重渲染；
+// 回调直接传 actions（引用稳定），闭包在行内部建
+const TransferRow = memo(function TransferRow({
   task,
   driveName,
   onToggle,
@@ -162,12 +168,13 @@ function TransferRow({
 }: {
   task: TransferTask;
   driveName: string;
-  onToggle: () => void;
-  onRemove: () => void;
+  onToggle: (id: string) => void;
+  onRemove: (id: string) => void;
 }) {
   const percent = task.size > 0 ? Math.min(100, (task.transferred / task.size) * 100) : 100;
   const upload = task.direction === "upload";
-  const DirectionIcon = upload ? ArrowUpFromLine : ArrowDownToLine;
+  const cross = task.direction === "cross";
+  const DirectionIcon = cross ? ArrowRightLeft : upload ? ArrowUpFromLine : ArrowDownToLine;
   const pausable = task.status === "running" || task.status === "waiting";
   const ToggleIcon = pausable ? Pause : task.status === "failed" ? RotateCw : Play;
   const toggleLabel = pausable ? "暂停" : task.status === "failed" ? "重试" : "继续";
@@ -185,9 +192,9 @@ function TransferRow({
         <span
           className={cn(
             "absolute -right-1 -bottom-1 flex size-4 items-center justify-center rounded-full text-white ring-2 ring-card",
-            upload ? "bg-emerald-500" : "bg-primary",
+            upload ? "bg-emerald-500" : cross ? "bg-violet-500" : "bg-primary",
           )}
-          title={upload ? "上传" : "下载"}
+          title={upload ? "上传" : cross ? "跨盘转存" : "下载"}
         >
           <DirectionIcon className="size-2.5 stroke-3" />
         </span>
@@ -197,6 +204,11 @@ function TransferRow({
           <span className="truncate font-medium" title={task.name}>
             {task.name}
           </span>
+          {cross && task.sourceName && (
+            <Badge variant="outline" className="shrink-0 bg-violet-500/8 font-normal text-violet-600 dark:text-violet-400">
+              从 {task.sourceName}
+            </Badge>
+          )}
           <Badge variant="outline" className="shrink-0 font-normal text-muted-foreground">
             {driveName}
           </Badge>
@@ -279,7 +291,7 @@ function TransferRow({
             variant={failed ? "outline" : "ghost"}
             aria-label={toggleLabel}
             title={toggleLabel}
-            onClick={onToggle}
+            onClick={() => onToggle(task.id)}
           >
             <ToggleIcon />
           </Button>
@@ -290,7 +302,7 @@ function TransferRow({
           aria-label="移除"
           title="移除"
           className="text-muted-foreground hover:text-destructive"
-          onClick={onRemove}
+          onClick={() => onRemove(task.id)}
         >
           <X />
         </Button>
@@ -298,3 +310,4 @@ function TransferRow({
     </div>
   );
 }
+);

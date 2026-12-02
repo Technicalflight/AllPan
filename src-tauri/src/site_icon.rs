@@ -70,7 +70,9 @@ impl SiteIcons {
         headers.insert(header::ACCEPT, header::HeaderValue::from_static("text/html,image/*,*/*;q=0.8"));
         headers.insert(header::ACCEPT_LANGUAGE, header::HeaderValue::from_static("zh-CN,zh;q=0.9"));
         let http = Client::builder()
-            // 跳转由 get_limited 逐跳校验后手动跟随
+            // 跳转由 get_limited 逐跳校验后手动跟随；DNS 解析也过滤内网地址，
+            // 关掉 ensure_public 校验与实际连接之间的 rebinding TOCTOU
+            .dns_resolver(std::sync::Arc::new(crate::drive::PublicDnsResolver))
             .redirect(redirect::Policy::none())
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(15))

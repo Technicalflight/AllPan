@@ -8,7 +8,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } fr
 import { api, errorMessage, type BrowserImportScan } from "@/lib/api";
 import { DRIVE_KINDS } from "@/lib/drive-kinds";
 import { cn } from "@/lib/utils";
-import { useAppStore } from "@/store/app-store";
+import { useAppState, useAppActions } from "@/store/app-store";
 
 /** 导入原理：确认弹窗里逐条说明，点「继续导入」前必须展示 */
 const PRINCIPLE: string[] = [
@@ -31,7 +31,8 @@ interface ImportResult {
 }
 
 export function BrowserImportDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const { state, addDrive } = useAppStore();
+  const state = useAppState();
+  const { addDrive } = useAppActions();
   // 打开先看警告页，点确认后才开始扫描浏览器
   const [stage, setStage] = useState<"warning" | "scan">("warning");
   const [scan, setScan] = useState<BrowserImportScan | null>(null);

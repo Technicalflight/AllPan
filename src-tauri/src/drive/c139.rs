@@ -24,8 +24,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::codec::{BytesCodec, FramedRead};
 
 use super::{
-    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, TIME_FORMAT, UploadCtx,
-    UploadProgress, format_time, now_time, public_url, share_session,
+    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, ShareRecord,
+    TIME_FORMAT, UploadCtx, UploadProgress, format_time, now_time, public_url, share_session,
 };
 use crate::error::{AppError, Result};
 use crate::secrets::Credentials;
@@ -856,6 +856,57 @@ impl Drive for C139 {
         Err(AppError::Api("移动云盘转存仍在处理中，请稍后到网盘里查看".into()))
     }
 
+    /// 我创建的分享。已按网页版抓包校准（2026-11-29）：
+    /// POST /outlink/v1.0/getOutLinkList，getOutLinkLstReq 里 bNum/eNum 是
+    /// 1 起的条目区间（一次 100 条），commonAccountInfo 带本机手机号
+    async fn list_my_shares(&self) -> Result<Vec<ShareRecord>> {
+        let data = self.post(
+            "https://yun.139.com/orchestration/personalCloud-rebuild/outlink/v1.0/getOutLinkList",
+            &json!({
+                "getOutLinkLstReq": {
+                    "needSetAccount": true,
+                    "srt": 1,
+                    "srtDr": 0,
+                    "bNum": 1,
+                    "eNum": 100,
+                    "qryType": 1,
+                    "commonAccountInfo": { "account": self.account, "accountType": 1 },
+                }
+            }),
+            true,
+        )
+        .await?;
+        // 响应外层是 getOutLinkLstRsp（可能再嵌一层），逐个候选指针找 linkList
+        let list = data
+            .pointer("/getOutLinkLstRsp/linkList")
+            .or_else(|| data.pointer("/linkList"))
+            .or_else(|| data.pointer("/getOutLinkLstRsp/linkLst"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(list.iter().filter_map(parse_c139_share).collect())
+    }
+
+    /// 取消分享。已按网页版抓包校准：POST /outlink/v1.0/delOutLink，
+    /// delOutLinkReq.linkIDs 是分享链接 ID 数组（批量）
+    async fn cancel_shares(&self, share_ids: &[String]) -> Result<()> {
+        if share_ids.is_empty() {
+            return Ok(());
+        }
+        self.post(
+            "https://yun.139.com/orchestration/personalCloud-rebuild/outlink/v1.0/delOutLink",
+            &json!({
+                "delOutLinkReq": {
+                    "linkIDs": share_ids,
+                    "commonAccountInfo": { "account": self.account, "accountType": 1 },
+                }
+            }),
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn share_download_link(&self, session: &str, fid: &str) -> Result<ShareDownload> {
         let s: ShareSession = share_session(session)?;
         let co_id = fid.strip_prefix(SHARE_FILE).unwrap_or(fid);
@@ -1251,6 +1302,31 @@ fn login_secinfo(password: &str) -> String {
 }
 
 /// 登录载荷：键序与官网一致（mcloud-sign 基于这段明文计算）
+/// 分享条目防御式解析：linkList 里的字段名逐字段回退，解析不出的条目跳过
+fn parse_c139_share(entry: &Value) -> Option<ShareRecord> {
+    let share_id = ["linkID", "linkId", "id"]
+        .iter()
+        .find_map(|k| match entry.get(*k) {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::Number(n)) => n.as_i64().map(|i| i.to_string()),
+            _ => None,
+        })?;
+    let title = ["linkName", "name", "title", "catalogName"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .unwrap_or_default();
+    let created = ["createTime", "createTimeStr", "validTime", "gmtCreate"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .map(str::to_owned);
+    let password = ["passwd", "pwd", "password"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(ShareRecord { share_id, title: title.to_owned(), url: String::new(), created, expire_days: None, password })
+}
+
 fn login_payload_json(account: &str, password: &str, random: &str) -> String {
     let esc = |s: &str| serde_json::to_string(s).expect("字符串转义不会失败");
     format!(

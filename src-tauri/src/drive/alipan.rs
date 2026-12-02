@@ -33,8 +33,8 @@ use percent_encoding::{CONTROLS, AsciiSet, percent_decode_str, utf8_percent_enco
 use chrono::{TimeDelta, Utc};
 
 use super::{
-    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, UploadCtx,
-    UploadProgress, format_time, now_time, public_url, share_session,
+    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, ShareRecord,
+    UploadCtx, UploadProgress, format_time, now_time, public_url, share_session,
 };
 use crate::error::{AppError, Result};
 use crate::secrets::{self, Credentials};
@@ -555,6 +555,75 @@ impl Drive for Alipan {
         self.batch_with("保存", "/file/copy", bodies, Some(&s.token)).await
     }
 
+    /// 我创建的分享。adrive/v3/share/list 已实测 not exist：阿里把分享记录放在
+    /// share_link 命名空间（v2 网页端是 /share/list），按候选顺序探测，
+    /// 我创建的分享。已按网页版抓包校准（2026-11-29）：POST /adrive/v3/share_link/list，
+    /// body 的 creator 是「用户 ID 字符串」（此前发布尔 true 被 Forbidden）；
+    /// 用户 ID 从 access token 的 JWT payload（userId 字段）里解出；
+    /// limit=20、order_by=browse_count 都照抄网页版，offset_token 翻页
+    async fn list_my_shares(&self) -> Result<Vec<ShareRecord>> {
+        let token = self.access_token().await?;
+        let user_id = user_id_from_access_token(&token)
+            .ok_or_else(|| AppError::Api("无法从登录态解析用户 ID（userId）".into()))?;
+        let mut records = Vec::new();
+        let mut offset = String::new();
+        loop {
+            super::check_page(records.len() / 20 + 1)?;
+            let page: Value = self
+                .post(
+                    "/adrive/v3/share_link/list",
+                    json!({
+                        "creator": user_id,
+                        "include_canceled": false,
+                        "category": "file,album",
+                        "limit": 20,
+                        "offset_token": offset,
+                        "order_by": "browse_count",
+                        "order_direction": "DESC",
+                    }),
+                )
+                .await?;
+            let empty = Vec::new();
+            let list = ["result", "shares", "items"]
+                .iter()
+                .find_map(|k| page.get(*k).and_then(Value::as_array))
+                .unwrap_or(&empty);
+            records.extend(list.iter().filter_map(parse_alipan_share));
+            offset = page
+                .get("next_offset_token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if offset.is_empty() || list.is_empty() {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
+    /// 取消分享。已按网页版抓包校准（2026-11-29）：取消包在 v4/batch 网关里，
+    /// 子请求 POST /share_link/cancel {share_id}，一次一个
+    async fn cancel_shares(&self, share_ids: &[String]) -> Result<()> {
+        for share_id in share_ids {
+            let _: Value = self
+                .post(
+                    "/adrive/v4/batch",
+                    json!({
+                        "requests": [{
+                            "body": { "share_id": share_id },
+                            "headers": { "Content-Type": "application/json" },
+                            "id": share_id,
+                            "method": "POST",
+                            "url": "/share_link/cancel",
+                        }],
+                        "resource": "file",
+                    }),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     /// 分享文件可以直接取下载地址，不用先保存到自己的网盘
     async fn share_download_link(&self, session: &str, fid: &str) -> Result<ShareDownload> {
         let s: ShareSession = share_session(session)?;
@@ -647,6 +716,37 @@ impl Drive for Alipan {
             .await?;
         Ok(())
     }
+}
+
+/// 从 access token（JWT）的 payload 里解出 userId——share_link/list 的
+/// creator 参数要的是它（网页版请求里就是一个用户 ID 字符串）
+fn user_id_from_access_token(access: &str) -> Option<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let payload = access.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("userId").and_then(Value::as_str).map(str::to_owned)
+}
+
+/// 分享条目防御式解析：字段名逐字段回退，解析不出的条目跳过
+fn parse_alipan_share(entry: &Value) -> Option<ShareRecord> {    let share_id = ["share_id", "shareId", "id"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let title = ["share_name", "title", "name", "file_name"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .unwrap_or_default();
+    let created = entry.get("created_at").and_then(Value::as_str).and_then(format_time);
+    let password = ["share_pwd", "pwd", "pass_code"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(ShareRecord { share_id, title: title.to_owned(), url: String::new(), created, expire_days: None, password })
 }
 
 /// 批量移动 / 复制，每批最多 BATCH_SIZE 项

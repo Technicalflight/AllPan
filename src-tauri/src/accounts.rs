@@ -119,6 +119,12 @@ impl DriveManager {
 
         {
             let mut accounts = self.accounts.lock().expect("accounts lock");
+            // 查重发生在两个 await 之前：并发添加同名网盘（双击/重试）会双双通过
+            // 第一道检查，这里必须复查，否则账号列表出现重名
+            if accounts.iter().any(|a| a.name == name) {
+                let _ = secrets::delete(&id);
+                return Err(AppError::Invalid("已存在同名网盘".into()));
+            }
             let mut next = accounts.clone();
             next.push(meta.clone());
             if let Err(e) = self.persist(&next) {

@@ -23,8 +23,8 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::{
-    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, UploadCtx,
-    UploadProgress, format_unix, public_url, share_session,
+    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, ShareRecord,
+    UploadCtx, UploadProgress, format_unix, public_url, share_session,
 };
 use crate::error::{AppError, Result};
 use crate::secrets::Credentials;
@@ -154,7 +154,13 @@ impl Quark {
                 return Err(AppError::Auth(format!("{label}登录已失效，请重新登录")));
             }
             let message = envelope.message.filter(|m| !m.is_empty()).unwrap_or_else(|| format!("{label}接口返回错误"));
-            return Err(AppError::Api(format!("{message}（code {code}）")));
+            // Spring 风格的错误页（404 路由等）没有 code 字段：显示真实 HTTP 状态
+            // 而不是把缺失的 code 误报成 0
+            let code_text = match envelope.code {
+                Some(code) => format!("code {code}"),
+                None => format!("HTTP {}", envelope.status.map(|s| s.to_string()).unwrap_or_else(|| status.to_string())),
+            };
+            return Err(AppError::Api(format!("{message}（{code_text}）")));
         }
         let data = envelope.data.unwrap_or(Value::Null);
         Ok(serde_json::from_value(data)?)
@@ -463,6 +469,56 @@ impl Drive for Quark {
             "scene": "link",
         }));
         self.run_task(builder).await?;
+        Ok(())
+    }
+
+    /// 我创建的分享（夸克/UC 同一套接口）。已按网页版抓包校准（2026-11-29）：
+    /// GET /1/clouddrive/share/mypage/detail，_page/_size 翻页，
+    /// _order_field=created_at&_order_type=desc&_filter=all&_share_type=0,1
+    async fn list_my_shares(&self) -> Result<Vec<ShareRecord>> {
+        let mut records = Vec::new();
+        loop {
+            let page = (records.len() / 50 + 1).to_string();
+            let page_data: Value = self
+                .get_json(
+                    "/1/clouddrive/share/mypage/detail",
+                    &[
+                        ("_page", page.as_str()),
+                        ("_size", "50"),
+                        ("_order_field", "created_at"),
+                        ("_order_type", "desc"),
+                        ("_fetch_total", "1"),
+                        ("_filter", "all"),
+                        ("_share_type", "0,1"),
+                    ],
+                )
+                .await?;
+            let empty = Vec::new();
+            let list = ["list", "share_list", "records"]
+                .iter()
+                .find_map(|k| page_data.get(*k).and_then(Value::as_array))
+                .unwrap_or(&empty);
+            records.extend(list.iter().filter_map(parse_quark_share));
+            if list.len() < 50 {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
+    /// 取消分享。已按网页版抓包校准：POST /1/clouddrive/share/delete
+    /// {share_ids:[…]}（批量，share_ids 是字符串数组）
+    async fn cancel_shares(&self, share_ids: &[String]) -> Result<()> {
+        if share_ids.is_empty() {
+            return Ok(());
+        }
+        let builder = self
+            .http
+            .post(self.url("/1/clouddrive/share/delete"))
+            .query(&self.site.pr_fr)
+            .query(&UC_PARAM)
+            .json(&json!({ "share_ids": share_ids }));
+        let _: Value = self.call(builder).await?;
         Ok(())
     }
 
@@ -893,6 +949,35 @@ struct ListPage<T> {
 
 fn empty_list<T>() -> Vec<T> {
     Vec::new()
+}
+
+/// 分享记录条目的防御式解析：字段名各处不统一，逐字段回退，
+/// 解析不出的条目跳过而不是让整列表失败
+fn parse_quark_share(entry: &Value) -> Option<ShareRecord> {
+    let share_id = ["share_id", "fid", "id"]
+        .iter()
+        .find_map(|k| match entry.get(*k) {
+            Some(Value::Number(n)) => n.as_i64().map(|i| i.to_string()),
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        })?;
+    let title = ["title", "share_title", "file_name", "share_name"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .unwrap_or_default();
+    let created = ["create_at", "created_at", "gmt_create"]
+        .iter()
+        .find_map(|k| match entry.get(*k) {
+            Some(Value::Number(n)) => n.as_i64().and_then(format_unix),
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        });
+    let password = ["passcode", "pwd", "password"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(ShareRecord { share_id, title: title.to_owned(), url: String::new(), created, expire_days: None, password })
 }
 
 impl<T> Default for ListPage<T> {

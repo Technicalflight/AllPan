@@ -25,7 +25,7 @@ import {
 } from "@/lib/api";
 import { formatSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { useAppStore } from "@/store/app-store";
+import { useAppState } from "@/store/app-store";
 import type { DriveAccount } from "@/types/drive";
 
 const BIND_ITEMS = [
@@ -57,7 +57,7 @@ function copy(text: string, what: string) {
 }
 
 export function HubPage() {
-  const { state } = useAppStore();
+  const state = useAppState();
   const [saved, setSaved] = useState<HubConfig | null>(null);
   const [draft, setDraft] = useState<HubConfig | null>(null);
   const [status, setStatus] = useState<HubStatus | null>(null);

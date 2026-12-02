@@ -197,6 +197,24 @@ pub struct OpenedShare {
     pub root: String,
 }
 
+/// 分享中心：我创建的一条分享（字段按网盘实际返回尽力填充）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareRecord {
+    /// 各网盘自己的分享 id（取消分享时用）
+    pub share_id: String,
+    /// 标题（通常是分享的源路径或文件名）
+    pub title: String,
+    /// 分享链接（网盘不返回就留空）
+    pub url: String,
+    /// 创建时间（显示串）
+    pub created: Option<String>,
+    /// 有效期天数；None = 永久或未知
+    pub expire_days: Option<i64>,
+    /// 提取码
+    pub password: Option<String>,
+}
+
 fn share_session<T: serde::de::DeserializeOwned>(session: &str) -> Result<T> {
     serde_json::from_str(session).map_err(|_| AppError::Invalid("分享会话无效，请重新解析链接".into()))
 }
@@ -269,6 +287,14 @@ pub trait Drive: Send + Sync {
     /// 把分享里的文件保存到自己网盘的 target_fid 目录下
     async fn save_share(&self, _session: &str, _fids: &[String], _target_fid: &str) -> Result<()> {
         Err(AppError::Unsupported("该网盘的分享链接解析"))
+    }
+    /// 我创建的分享列表（分享中心聚合用）；不支持的网盘返回 Unsupported
+    async fn list_my_shares(&self) -> Result<Vec<ShareRecord>> {
+        Err(AppError::Unsupported("该网盘暂不支持分享管理"))
+    }
+    /// 取消（删除）我创建的分享；ids 来自 list_my_shares 的 share_id
+    async fn cancel_shares(&self, _share_ids: &[String]) -> Result<()> {
+        Err(AppError::Unsupported("该网盘暂不支持分享管理"))
     }
     /// 分享里某个文件的下载地址，每次开始下载时重新获取
     async fn share_download_link(&self, _session: &str, _fid: &str) -> Result<ShareDownload> {

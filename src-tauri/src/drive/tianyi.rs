@@ -32,7 +32,8 @@ const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const APP_ID: &str = "cloud";
 /// 根目录：个人云盘的主目录 ID
-const PAGE_SIZE: u32 = 60;
+/// 单页 60 条时大目录要几十次请求；提到 500（接口按实际返回数翻页，超限服务端自截断）
+const PAGE_SIZE: u32 = 500;
 const MAX_PAGES: usize = 100;
 const REDIRECT_HOPS: usize = 8;
 
@@ -95,8 +96,7 @@ impl Tianyi {
                 .send()
                 .await
                 .map_err(|e| AppError::Api(format!("天翼登录页打不开（{e}）")))?;
-            let set_cookies = collect_cookies(&response, &mut cookies);
-            let _ = set_cookies;
+            collect_cookies(&response, &mut cookies);
             match response.headers().get(reqwest::header::LOCATION) {
                 Some(next) => {
                     let next = resolve(&hops, next.to_str().unwrap_or_default());
@@ -490,7 +490,7 @@ pub async fn send_sms_code(_http: &Client, phone: &str) -> Result<Value> {
     let pre = enc_data.get("pre").and_then(Value::as_str).unwrap_or("{NRP}").to_owned();
     let pub_key = enc_data.get("pubKey").and_then(Value::as_str).filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::Api("天翼登录没有下发 RSA 公钥".into()))?;
-    let key = RsaPublicKey::from_public_key_der(&rsa_der_decode(&pub_key)?)
+    let key = RsaPublicKey::from_public_key_der(&rsa_der_decode(pub_key)?)
         .map_err(|e| AppError::Api(format!("天翼登录的 RSA 公钥无法解析（{e}）")))?;
     let rsa_wrap = |text: &str| -> Result<String> {
         let mut rng = OsRng;

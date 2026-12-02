@@ -2,16 +2,19 @@ mod accounts;
 mod aggregate;
 mod baidu_verify;
 mod browser_import;
+mod clipboard_watch;
 mod commands;
 mod drive;
 mod error;
 mod hub;
+mod monitor;
 mod net_proxy;
 mod oauth_login;
 mod preview;
 mod secrets;
 mod share_link;
 mod site_icon;
+mod sync;
 mod transfer;
 
 use std::sync::Arc;
@@ -78,6 +81,15 @@ pub fn run() {
             let hub = hub::Hub::new(app.handle().clone(), &data_dir)?;
             hub.start_if_enabled();
             app.manage(hub);
+            let sync = Arc::new(sync::SyncManager::new(app.handle().clone(), &data_dir)?);
+            sync.start();
+            app.manage(sync);
+            // 账号健康监听：登录失效的账号自动移除（启动 20 秒后首轮探活）
+            let monitor = Arc::new(monitor::AccountMonitor::new(app.handle().clone()));
+            monitor.start();
+            app.manage(monitor);
+            // 剪贴板分享识别：复制了网盘链接/口令时弹「去转存」引导
+            clipboard_watch::spawn(app.handle().clone());
             setup_tray(app)?;
             Ok(())
         })
@@ -95,6 +107,10 @@ pub fn run() {
             commands::sms_send,
             commands::sms_verify,
             commands::remove_drive,
+            commands::probe_account,
+            commands::start_cross_transfer,
+            aggregate::space_all,
+            commands::set_clipboard_watch,
             commands::refresh_quota,
             commands::baidu_verify_sms_info,
             commands::baidu_verify_sms_send,
@@ -104,6 +120,8 @@ pub fn run() {
             aggregate::search_all,
             aggregate::trash_all,
             aggregate::duplicates_all,
+            aggregate::shares_all,
+            aggregate::cancel_share,
             commands::create_folder,
             commands::rename_file,
             commands::delete_files,
@@ -119,6 +137,11 @@ pub fn run() {
             commands::restore_files,
             commands::delete_forever,
             commands::empty_trash,
+            sync::sync_list,
+            sync::sync_save,
+            sync::sync_remove,
+            sync::sync_run_now,
+            commands::set_webhook,
             commands::list_transfers,
             commands::start_download,
             commands::start_upload,

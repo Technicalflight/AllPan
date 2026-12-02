@@ -52,6 +52,12 @@
     --shadow-lift: 0 6px 16px -4px var(--shadow-color), 0 2px 6px -2px var(--shadow-color);
 }
 
+/* 紧凑密度：整体缩小根字号（Tailwind 用 rem），一屏显示更多内容；
+   App 里通过 <html data-density="compact"> 开关 */
+html[data-density="compact"] {
+    font-size: 14.5px;
+}
+
 /* 中性色带一点冷调（hue 264），主色为蓝 */
 :root {
     /* 自绘标题栏高度，侧边栏 / 右侧面板据此让出顶部空间 */

@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api, errorMessage, type QrPoll } from "@/lib/api";
 import { DRIVE_KINDS } from "@/lib/drive-kinds";
-import { useAppStore } from "@/store/app-store";
+import { useAppActions } from "@/store/app-store";
 import type { DriveAccount, DriveKind } from "@/types/drive";
 
 declare global {
@@ -65,7 +65,7 @@ function onEnter(action: () => void) {
  * 不可靠，一旦触发原生提交整个页面会重新加载，弹窗就没了。按钮全部是 type="button"。
  */
 export function SmsLogin({ kind, name, initialMobile = "", notice, onDone }: SmsLoginProps) {
-  const { insertDrive } = useAppStore();
+  const { insertDrive } = useAppActions();
   const label = DRIVE_KINDS[kind].label;
   const [mobile, setMobile] = useState(initialMobile);
   const [code, setCode] = useState("");

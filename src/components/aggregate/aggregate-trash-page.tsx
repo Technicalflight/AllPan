@@ -8,24 +8,33 @@ import { api, errorMessage, type TrashBucket } from "@/lib/api";
 import { formatSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
-/** 跨盘回收站聚合：全部网盘的回收站统一视图 + 批量恢复 */
+/** 跨盘回收站聚合：全部网盘的回收站统一视图 + 批量恢复。
+ *  数据带缓存（后端 5 分钟保鲜）：进页秒开缓存，刷新按钮才强制重扫。 */
 export function AggregateTrashPage() {
   const [buckets, setBuckets] = useState<TrashBucket[] | null>(null);
+  const [fetchedAt, setFetchedAt] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
+  // reloadKey 驱动重新拉取；force 区分「进页取缓存」与「手动强制重扫」
+  const [reloadState, setReloadState] = useState({ key: 0, force: false });
   // 每个网盘的操作状态：恢复中的 fid 集合
   const [busyFids, setBusyFids] = useState<Set<string>>(() => new Set());
   const [message, setMessage] = useState<string | null>(null);
+  // 数据年龄：每 5 秒跳一次的时钟
+  const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
     api
-      .trashAll()
-      .then((buckets) => {
-        if (!cancelled) setBuckets(buckets);
+      .trashAll(reloadState.force)
+      .then((result) => {
+        if (!cancelled) {
+          setBuckets(result.buckets);
+          setFetchedAt(result.fetchedAt);
+          setNow(Date.now());
+        }
       })
       .catch((e) => {
         if (!cancelled) setError(errorMessage(e));
@@ -36,11 +45,28 @@ export function AggregateTrashPage() {
     return () => {
       cancelled = true;
     };
-  }, [reloadKey]);
+  }, [reloadState]);
 
-  function reload() {
-    setReloadKey((k) => k + 1);
+  // 有数据年龄时启动心跳，让「N 秒前」实时走动
+  useEffect(() => {
+    if (!fetchedAt) return;
+    const timer = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(timer);
+  }, [fetchedAt]);
+
+  function refresh(force: boolean) {
+    setReloadState((r) => ({ key: r.key + 1, force }));
   }
+
+  const ageSec = fetchedAt > 0 ? Math.max(0, Math.floor((now - fetchedAt) / 1000)) : null;
+  const ageLabel =
+    ageSec === null
+      ? null
+      : ageSec < 60
+        ? `${ageSec} 秒前`
+        : ageSec < 3600
+          ? `${Math.floor(ageSec / 60)} 分钟前`
+          : `${Math.floor(ageSec / 3600)} 小时前`;
 
   async function restore(bucket: TrashBucket, fid: string) {
     const key = `${bucket.driveId}:${fid}`;
@@ -82,10 +108,15 @@ export function AggregateTrashPage() {
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader
         actions={
-          <Button variant="outline" size="sm" onClick={reload} disabled={loading}>
-            <RefreshCw />
-            刷新
-          </Button>
+          <>
+            {ageLabel && (
+              <span className="mr-1 text-xs text-muted-foreground">数据来自 {ageLabel}</span>
+            )}
+            <Button variant="outline" size="sm" onClick={() => refresh(true)} disabled={loading}>
+              <RefreshCw />
+              刷新
+            </Button>
+          </>
         }
       >
         <ArchiveRestore className="size-4 shrink-0 text-muted-foreground" />
@@ -102,9 +133,9 @@ export function AggregateTrashPage() {
       )}
       <ScrollArea className="min-h-0 flex-1">
         {loading ? (
-          <LoadingView label="正在并行读取全部回收站…" />
+          <LoadingView label={reloadState.force ? "正在并行读取全部回收站…" : "正在读取回收站缓存…"} />
         ) : error ? (
-          <ErrorView message={error} onRetry={reload} />
+          <ErrorView message={error} onRetry={() => refresh(true)} />
         ) : !buckets ? null : (
           <div className="flex flex-col gap-4 p-4">
             {supported.length === 0 && (

@@ -101,7 +101,9 @@ impl Default for HubConfig {
             auto_start: false,
             bind: "0.0.0.0".into(),
             port: DEFAULT_PORT,
-            reader_enabled: true,
+            // 默认关：集中盘首次开启不应让局域网内任意设备凭可猜测的存在性
+            // 浏览全部网盘。要共享时在设置里显式打开并分发只读密钥
+            reader_enabled: false,
             strategy: Strategy::MostFree,
             include_all: true,
             members: Vec::new(),
@@ -236,7 +238,9 @@ impl From<AppError> for HubError {
             }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        Self::new(status, e.to_string())
+        // 上游错误体可能带内部跳转地址/会话回显：回给局域网客户端前截断
+        let message = e.to_string().chars().take(300).collect::<String>();
+        Self::new(status, message)
     }
 }
 
@@ -540,17 +544,22 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/fs/move", post(api::move_files))
         .route("/api/fs/copy", post(api::copy_files))
         .route("/api/fs/delete", post(api::delete))
-        .route("/api/fs/upload", put(api::upload).post(api::upload))
+        // 上传是流式写盘的，单独不限请求体大小；其余 JSON 端点保持 axum
+        // 默认 2MB 上限（曾全局 disable，局域网设备可用数 GB body 打内存）
+        .route("/api/fs/upload", put(api::upload).post(api::upload).layer(DefaultBodyLimit::disable()))
         .route("/api/fs/download", get(api::download))
         .route("/api/fs/link", get(api::link))
+        .route("/api/quota", get(api::quota))
+        .route("/api/share/list", get(api::share_list))
+        .route("/api/share/cancel", post(api::share_cancel))
+        .route("/api/trash/list", get(api::trash_list))
+        .route("/api/trash/restore", post(api::trash_restore))
         .route("/dav", any(dav::handle))
         .route("/dav/", any(dav::handle))
         .route("/dav/{*path}", any(dav::handle))
         // AI 客户端用的 MCP；工具按密钥权限过滤，所以只读密钥也能连
         .route("/mcp", any(mcp::handle))
         .layer(middleware::from_fn_with_state(Arc::clone(&hub), auth))
-        // 上传是流式写盘的，不限请求体大小
-        .layer(DefaultBodyLimit::disable())
         // 加在鉴权层之后，不需要密钥，给客户端探测服务用
         .route("/api/health", get(|| async { Json(json!({ "ok": true, "name": "AllPan" })) }))
         .with_state(hub)
@@ -603,7 +612,7 @@ fn needs_admin(method: &Method, path: &str) -> bool {
     // /mcp 在工具层自己按权限拦
     !matches!(
         path,
-        "/api/me" | "/api/drives" | "/api/fs/list" | "/api/fs/get" | "/api/fs/download" | "/api/fs/link" | "/mcp"
+        "/api/me" | "/api/drives" | "/api/quota" | "/api/fs/list" | "/api/fs/get" | "/api/fs/download" | "/api/fs/link" | "/mcp"
     )
 }
 

@@ -114,7 +114,7 @@ impl BoxDrive {
             .send()
             .await?;
         let status = response.status();
-        let value: Value = serde_json::from_slice(&response.bytes().await?.to_vec()).map_err(|e| {
+        let value: Value = serde_json::from_slice(&response.bytes().await?).map_err(|e| {
             AppError::Auth(format!("Box 刷新登录态失败：响应无法解析（HTTP {}，{e}）", status.as_u16()))
         })?;
         let access = value
@@ -141,7 +141,9 @@ impl BoxDrive {
     }
 
     async fn force_refresh(&self) -> Result<String> {
-        let _guard = self.refreshing.lock().await;
+        // 这里绝不能再抢 refreshing 锁：ensure_access 内部也要拿同一把，
+        // 先抢再调它就是自重入死锁（一次 401 挂死整个账号）。清空 access 后
+        // 由 ensure_access 走正常刷新路径，单飞语义由它内部的锁保证。
         *self.access.lock().expect("access lock") = (String::new(), Instant::now());
         self.ensure_access().await
     }
@@ -195,9 +197,16 @@ impl BoxDrive {
     }
 }
 
+/// fid 拼进 URL path 前百分号编码：fid 含 / ? # 等字符时会改写请求路径。
+/// Box 的 item id 都是纯数字，编码对正常值零影响
+fn enc_fid(fid: &str) -> String {
+    percent_encoding::utf8_percent_encode(fid, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
 /// 文件与文件夹是两套端点：先按 files 试，404 再按 folders
 impl BoxDrive {
     async fn patch_item(&self, fid: &str, body: Value, step: &str) -> Result<Value> {
+        let fid = &enc_fid(fid);
         let files = {
             let token = self.ensure_access().await?;
             let response = self.net.client()
@@ -243,6 +252,7 @@ impl Drive for BoxDrive {
 
     async fn list(&self, fid: &str) -> Result<Vec<DriveFile>> {
         let fid = if fid.is_empty() { "0" } else { fid };
+        let fid = &enc_fid(fid);
         let mut out = Vec::new();
         let mut offset = 0u64;
         // Box 是 offset 分页；一次最多 1000 条
@@ -295,6 +305,7 @@ impl Drive for BoxDrive {
     /// DELETE 移入 Box 回收站（可恢复）
     async fn delete(&self, fids: &[String]) -> Result<()> {
         for fid in fids {
+            let fid = &enc_fid(fid);
             let token = self.ensure_access().await?;
             let files = {
                 let response = self.net.client()
@@ -336,6 +347,7 @@ impl Drive for BoxDrive {
     async fn delete_temp(&self, fids: &[String]) -> Result<()> {
         self.delete(fids).await?;
         for fid in fids {
+            let fid = &enc_fid(fid);
             let token = self.ensure_access().await?;
             // files 回收站彻底删除；失败（多半是文件夹）则试 folders 的 trash 端点
             let _ = self.net.client().delete(format!("{API}/files/{fid}/trash")).bearer_auth(token).send().await;
@@ -345,6 +357,7 @@ impl Drive for BoxDrive {
 
     /// 下载 = 内容端点 302 到免鉴权 CDN 直链，用 Location 当下载地址
     async fn download_link(&self, fid: &str) -> Result<DownloadLink> {
+        let fid = &enc_fid(fid);
         let token = self.ensure_access().await?;
         let value = self
             .api("读取文件信息", |token| {
@@ -504,6 +517,7 @@ impl Drive for BoxDrive {
         if options.password.is_some() {
             return Err(AppError::Unsupported("Box 分享的提取码"));
         }
+        let fid = &enc_fid(fid);
         let item_type = self
             .api("读取文件信息", |token| {
                 self.net.client()
@@ -541,6 +555,7 @@ impl Drive for BoxDrive {
 
     async fn copy_files(&self, fids: &[String], target_fid: &str) -> Result<()> {
         for fid in fids {
+            let fid = &enc_fid(fid);
             let files = {
                 let token = self.ensure_access().await?;
                 let response = self.net.client()

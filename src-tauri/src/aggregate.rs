@@ -6,8 +6,8 @@
 //! 重复清理按（文件名, 大小）跨盘全量对比，v1 不做内容哈希（需要拉取内容）。
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use serde::Serialize;
@@ -17,7 +17,7 @@ use tauri::{Emitter, State};
 type DupIndex = std::sync::Mutex<BTreeMap<(String, u64), Vec<DuplicateFile>>>;
 
 use crate::accounts::DriveManager;
-use crate::drive::{Drive, DriveFile, DriveKind};
+use crate::drive::{Drive, DriveFile, DriveKind, ShareRecord};
 use crate::error::Result;
 
 /// 重复扫描的进度事件：每个网盘扫完发一次
@@ -63,6 +63,65 @@ pub struct TrashBucket {
     pub supported: bool,
     pub items: Vec<DriveFile>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MySharesBucket {
+    pub drive_id: String,
+    pub drive_name: String,
+    pub kind_label: String,
+    pub kind: DriveKind,
+    pub supported: bool,
+    pub records: Vec<ShareRecord>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregatedShares {
+    pub buckets: Vec<MySharesBucket>,
+}
+
+/// 分享中心：聚合各网盘「我创建的分享」。5 分钟缓存（force=true 绕过）；
+/// 单个网盘失败不影响其他结果；不支持的网盘 supported=false 由前端展示提示
+#[tauri::command]
+pub async fn shares_all(manager: State<'_, DriveManager>, force: bool) -> Result<AggregatedShares> {
+    if !force {
+        let guard = SHARES_CACHE.lock().expect("shares cache lock");
+        if let Some((_, hit)) = guard.as_ref().filter(|(at, _)| at.elapsed() < SHARES_CACHE_TTL) {
+            return Ok(hit.clone());
+        }
+    }
+    let drives = resolved_drives(&manager).await;
+    let jobs = drives.iter().map(|(drive_id, drive_name, kind_label, kind, drive)| {
+        let drive_id = drive_id.clone();
+        let drive_name = drive_name.clone();
+        let kind_label = kind_label.clone();
+        let kind = *kind;
+        let drive = drive.clone();
+        async move {
+            let outcome = drive.list_my_shares().await;
+            let (supported, records, error) = match outcome {
+                Ok(records) => (true, records, None),
+                Err(crate::error::AppError::Unsupported(_)) => (false, Vec::new(), None),
+                Err(e) => (true, Vec::new(), Some(e.to_string())),
+            };
+            MySharesBucket { drive_id, drive_name, kind_label, kind, supported, records, error }
+        }
+    });
+    let buckets = join_chunked(jobs.collect(), AGGREGATE_CONCURRENCY, AGGREGATE_BATCH_PAUSE).await;
+    let result = AggregatedShares { buckets };
+    *SHARES_CACHE.lock().expect("shares cache lock") = Some((Instant::now(), result.clone()));
+    Ok(result)
+}
+
+/// 取消一个网盘上的分享（分享中心调用）；取消后分享中心缓存整体失效
+#[tauri::command]
+pub async fn cancel_share(manager: State<'_, DriveManager>, drive_id: String, share_ids: Vec<String>) -> Result<()> {
+    manager.drive(&drive_id).await?.cancel_shares(&share_ids).await?;
+    *SHARES_CACHE.lock().expect("shares cache lock") = None;
+    Ok(())
 }
 
 #[derive(Clone, Serialize)]
@@ -143,6 +202,134 @@ async fn join_chunked<F: std::future::Future>(
     out
 }
 
+// ---------------- 空间分析（容量中心） ----------------
+
+/// 大文件榜的一项
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceFile {
+    pub fid: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// 类型分布的一项
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceType {
+    pub label: String,
+    pub size: u64,
+    pub count: usize,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceBucket {
+    pub drive_id: String,
+    pub drive_name: String,
+    pub kind_label: String,
+    pub total_size: u64,
+    pub file_count: usize,
+    pub types: Vec<SpaceType>,
+    /// 占用最大的文件，每盘前 50 个
+    pub top: Vec<SpaceFile>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregatedSpace {
+    pub drives: Vec<SpaceBucket>,
+}
+
+/// 扩展名 → 分类。覆盖常见后缀即可，其余归「其他」
+fn file_category(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "ts" | "webm" | "m4v" | "rmvb" | "3gp" => "视频",
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "tiff" | "svg" => "图片",
+        "mp3" | "flac" | "wav" | "aac" | "ogg" | "m4a" | "wma" | "ape" => "音频",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" | "epub" | "mobi" => "文档",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" => "压缩包",
+        "exe" | "msi" | "apk" | "dmg" | "iso" | "deb" | "rpm" => "安装包",
+        _ => "其他",
+    }
+}
+
+/// 空间分析：聚合各网盘的容量占用——类型分布 + 大文件榜。
+/// 树数据与重复清理共用（DUP_TREES 10 分钟缓存），扫描过重复清理后这里是零请求秒开
+#[tauri::command]
+pub async fn space_all(manager: State<'_, DriveManager>, force: bool) -> Result<AggregatedSpace> {
+    let drives = resolved_drives(&manager).await;
+    let jobs: Vec<_> = drives
+        .into_iter()
+        .map(|(drive_id, drive_name, kind_label, kind, drive)| async move {
+            match dup_trees_get(&drive_id).filter(|_| !force) {
+                Some(files) => space_bucket(&drive_id, &drive_name, &kind_label, &files),
+                None => match walk_drive_concurrent(drive, &drive_id, kind.root_fid(), 2).await {
+                    Ok(files) => {
+                        dup_trees_store(&drive_id, &files);
+                        space_bucket(&drive_id, &drive_name, &kind_label, &files)
+                    }
+                    Err(e) => SpaceBucket {
+                        drive_id,
+                        drive_name,
+                        kind_label,
+                        total_size: 0,
+                        file_count: 0,
+                        types: Vec::new(),
+                        top: Vec::new(),
+                        error: Some(e),
+                    },
+                },
+            }
+        })
+        .collect();
+    let drives = join_chunked(jobs, AGGREGATE_CONCURRENCY, AGGREGATE_BATCH_PAUSE).await;
+    Ok(AggregatedSpace { drives })
+}
+
+fn space_bucket(drive_id: &str, drive_name: &str, kind_label: &str, files: &[DriveFile]) -> SpaceBucket {
+    // 类型分布 + 总量；空目录不算文件
+    let mut order: Vec<&'static str> = Vec::new();
+    let mut acc: BTreeMap<&'static str, (u64, usize)> = BTreeMap::new();
+    let mut sized: Vec<&DriveFile> = files.iter().filter(|f| !f.is_dir).collect();
+    for file in &sized {
+        let size = file.size.unwrap_or(0);
+        let category = file_category(&file.name);
+        let entry = acc.entry(category).or_insert_with(|| {
+            order.push(category);
+            (0, 0)
+        });
+        entry.0 += size;
+        entry.1 += 1;
+    }
+    let types = order
+        .into_iter()
+        .map(|label| {
+            let (size, count) = acc[label];
+            SpaceType { label: label.to_owned(), size, count }
+        })
+        .collect();
+    // 大文件榜：按大小取前 50
+    sized.sort_by_key(|f| std::cmp::Reverse(f.size.unwrap_or(0)));
+    let top = sized
+        .into_iter()
+        .take(50)
+        .map(|f| SpaceFile { fid: f.fid.clone(), name: f.name.clone(), size: f.size.unwrap_or(0) })
+        .collect();
+    SpaceBucket {
+        drive_id: drive_id.to_owned(),
+        drive_name: drive_name.to_owned(),
+        kind_label: kind_label.to_owned(),
+        total_size: files.iter().filter(|f| !f.is_dir).map(|f| f.size.unwrap_or(0)).sum(),
+        file_count: files.iter().filter(|f| !f.is_dir).count(),
+        types,
+        top,
+        error: None,
+    }
+}
+
 fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -158,12 +345,23 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-/// 跨盘并行搜索：每个网盘独立执行 search，Unsupported 的静默跳过
+/// 跨盘并行搜索：每个网盘独立执行 search，Unsupported 的静默跳过。
+/// 同一关键词 60 秒内直接复用缓存（force=true 的「重新搜索」绕过）
 #[tauri::command]
-pub async fn search_all(manager: State<'_, DriveManager>, keyword: String) -> Result<AggregatedSearch> {
+pub async fn search_all(
+    manager: State<'_, DriveManager>,
+    keyword: String,
+    force: bool,
+) -> Result<AggregatedSearch> {
     let keyword = keyword.trim().to_owned();
     if keyword.is_empty() {
         return Ok(AggregatedSearch { hits: Vec::new(), failed: Vec::new(), searched: 0 });
+    }
+    if !force {
+        let guard = SEARCH_CACHE.lock().expect("search cache lock");
+        if let Some((_, hit)) = guard.get(&keyword).filter(|(at, _)| at.elapsed() < SEARCH_CACHE_TTL) {
+            return Ok(hit.clone());
+        }
     }
     let drives = resolved_drives(&manager).await;
     let searched = drives.len();
@@ -183,7 +381,7 @@ pub async fn search_all(manager: State<'_, DriveManager>, keyword: String) -> Re
             outcome
                 .as_ref()
                 .err()
-                .map_or(false, |e| is_rate_limit(&e.to_string()))
+                .is_some_and(|e| is_rate_limit(&e.to_string()))
         })
         .map(|(id, _, _, _)| id.clone())
         .collect::<Vec<_>>();
@@ -225,12 +423,116 @@ pub async fn search_all(manager: State<'_, DriveManager>, keyword: String) -> Re
             Err(e) => failed.push(DriveFailure { drive_id, drive_name, message: e.to_string() }),
         }
     }
-    Ok(AggregatedSearch { hits, failed, searched })
+    let result = AggregatedSearch { hits, failed, searched };
+    SEARCH_CACHE
+        .lock()
+        .expect("search cache lock")
+        .insert(keyword, (Instant::now(), result.clone()));
+    Ok(result)
 }
 
-/// 跨盘回收站聚合：不支持回收站的网盘标记 supported=false
+/// 回收站聚合缓存：(采集时刻 Instant, 采集时刻墙钟 ms, 结果)。
+/// 切换页面秒开缓存，避免每次进页全量重扫；恢复/清空后按盘失效
+static TRASH_CACHE: Mutex<Option<(Instant, i64, Vec<TrashBucket>)>> = Mutex::new(None);
+/// 缓存保鲜期：超过后进入页面自动重扫（数据最多旧 5 分钟）
+const TRASH_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// 搜索结果缓存：同一关键词 60 秒内直接复用（浏览文件时反复搜索同一词很常见；
+/// force=true 的「重新搜索」绕过）。也是防频繁的一环：命中缓存就不打网盘接口
+static SEARCH_CACHE: Mutex<BTreeMap<String, (Instant, AggregatedSearch)>> = Mutex::new(BTreeMap::new());
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// 分享中心缓存：5 分钟保鲜；取消分享后整体失效
+static SHARES_CACHE: Mutex<Option<(Instant, AggregatedShares)>> = Mutex::new(None);
+const SHARES_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// 重复清理的每盘文件树缓存：TTL 10 分钟。全盘树扫描是所有工具里最重的操作，
+/// 增删改文件后按盘失效；这是对重复清理最大的提速，也是最大的防频繁手段
+static DUP_TREES: Mutex<BTreeMap<String, (Instant, Vec<DriveFile>)>> = Mutex::new(BTreeMap::new());
+const DUP_TREES_TTL: Duration = Duration::from_secs(600);
+
+/// 删除/改名/移动/复制/上传后使对应盘的重复清理树缓存失效（commands 层调用）。
+/// 同时清空该盘的目录列表缓存：walk 与同步扫描共用它，增删改后必须拿到新数据
+pub(crate) fn invalidate_dup_trees(drive_id: &str) {
+    DUP_TREES.lock().expect("dup trees lock").remove(drive_id);
+    DIR_CACHE.lock().expect("dir cache lock").retain(|(id, _), _| id != drive_id);
+}
+
+/// 跨工具的目录列表缓存（key = 盘 + 目录 fid）：重复清理的全盘扫描和目录同步的
+/// 远端扫描共用——同步紧跟着重复清理跑时，远端扫描近乎零请求。
+/// TTL 60 秒；文件浏览不经此缓存（走 commands::list_files，保持实时）。
+/// 命中直接返回；未命中调 drive.list 并写入
+pub(crate) async fn cached_tree_list(drive: &dyn Drive, drive_id: &str, fid: &str) -> Result<Vec<DriveFile>> {
+    {
+        let guard = DIR_CACHE.lock().expect("dir cache lock");
+        if let Some((_, files)) = guard
+            .get(&(drive_id.to_owned(), fid.to_owned()))
+            .filter(|(at, _)| at.elapsed() < DIR_CACHE_TTL)
+        {
+            return Ok(files.clone());
+        }
+    }
+    let files = drive.list(fid).await?;
+    DIR_CACHE
+        .lock()
+        .expect("dir cache lock")
+        .insert((drive_id.to_owned(), fid.to_owned()), (Instant::now(), files.clone()));
+    Ok(files)
+}
+
+fn dup_trees_get(drive_id: &str) -> Option<Vec<DriveFile>> {
+    let guard = DUP_TREES.lock().expect("dup trees lock");
+    guard
+        .get(drive_id)
+        .filter(|(at, _)| at.elapsed() < DUP_TREES_TTL)
+        .map(|(_, files)| files.clone())
+}
+
+fn dup_trees_store(drive_id: &str, files: &[DriveFile]) {
+    DUP_TREES
+        .lock()
+        .expect("dup trees lock")
+        .insert(drive_id.to_owned(), (Instant::now(), files.to_vec()));
+}
+
+/// 目录列表缓存（key = 盘 + 目录 fid），被重复清理扫描与目录同步远端扫描共用
+type DirCacheMap = BTreeMap<(String, String), (Instant, Vec<DriveFile>)>;
+static DIR_CACHE: Mutex<DirCacheMap> = Mutex::new(BTreeMap::new());
+const DIR_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// 失效聚合回收站缓存（恢复/清空/彻底删除后由变更命令调用）。
+/// 任一盘的数据变更后整体过期：若只摘除该盘条目，缓存命中时
+/// 该盘会从列表里「消失」而非显示为空，误导用户。
+pub(crate) fn invalidate_trash_cache(_drive_id: &str) {
+    let mut guard = TRASH_CACHE.lock().expect("trash cache lock");
+    if let Some((at, fetched_at, _buckets)) = guard.as_mut() {
+        *at = Instant::now() - TRASH_CACHE_TTL;
+        *fetched_at = 0;
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashAllResult {
+    pub buckets: Vec<TrashBucket>,
+    /// 数据采集时刻（Unix 毫秒）；前端据此显示「数据来自 N 秒前」
+    pub fetched_at: i64,
+}
+
+/// 跨盘回收站聚合：`force=false` 时 5 分钟内的缓存直接返回（切页秒开）；
+/// `force=true` 强制重扫（刷新按钮）
 #[tauri::command]
-pub async fn trash_all(manager: State<'_, DriveManager>) -> Result<Vec<TrashBucket>> {
+pub async fn trash_all(
+    manager: State<'_, DriveManager>,
+    force: bool,
+) -> Result<TrashAllResult> {
+    if !force {
+        let guard = TRASH_CACHE.lock().expect("trash cache lock");
+        if let Some((at, fetched_at, buckets)) = guard.as_ref()
+            && at.elapsed() < TRASH_CACHE_TTL {
+                return Ok(TrashAllResult { buckets: buckets.clone(), fetched_at: *fetched_at });
+            }
+    }
     let drives = resolved_drives(&manager).await;
     let jobs = drives.iter().map(|(drive_id, drive_name, kind_label, _kind, drive)| {
         let drive_id = drive_id.clone();
@@ -246,7 +548,10 @@ pub async fn trash_all(manager: State<'_, DriveManager>) -> Result<Vec<TrashBuck
             TrashBucket { drive_id, drive_name, kind_label: kind_label.clone(), supported, items, error }
         }
     });
-    Ok(join_chunked(jobs.collect(), AGGREGATE_CONCURRENCY, AGGREGATE_BATCH_PAUSE).await)
+    let buckets = join_chunked(jobs.collect(), AGGREGATE_CONCURRENCY, AGGREGATE_BATCH_PAUSE).await;
+    let fetched_at = chrono::Utc::now().timestamp_millis();
+    *TRASH_CACHE.lock().expect("trash cache lock") = Some((Instant::now(), fetched_at, buckets.clone()));
+    Ok(TrashAllResult { buckets, fetched_at })
 }
 
 /// 单网盘并发广度扫描：共享队列 + `workers` 个协程并行列目录。
@@ -255,6 +560,7 @@ pub async fn trash_all(manager: State<'_, DriveManager>) -> Result<Vec<TrashBuck
 /// 失败的目录跳过并记录首个错误，其余目录继续扫（部分结果优于全盘放弃）。
 async fn walk_drive_concurrent(
     drive: Arc<dyn Drive>,
+    drive_id: &str,
     root: &str,
     workers: usize,
 ) -> std::result::Result<Vec<DriveFile>, String> {
@@ -265,6 +571,7 @@ async fn walk_drive_concurrent(
         in_flight: usize,
         first_error: Option<String>,
     }
+    let drive_id = drive_id.to_owned();
     let state = Arc::new(std::sync::Mutex::new(Walk {
         queue: std::collections::VecDeque::from([(root.to_owned(), 0usize)]),
         visited: BTreeMap::new(),
@@ -277,6 +584,7 @@ async fn walk_drive_concurrent(
     for _ in 0..workers {
         let state = Arc::clone(&state);
         let drive = drive.clone();
+        let drive_id = drive_id.clone();
         handles.push(tokio::spawn(async move {
             loop {
                 // 取一个待列目录；队列空且没有在飞任务时，本盘扫描完成、退出
@@ -309,7 +617,8 @@ async fn walk_drive_concurrent(
                             st.in_flight -= 1;
                             continue;
                         }
-                        let outcome = drive.list(&fid).await;
+                        // 走跨工具共享的目录缓存：与目录同步的远端扫描互惠
+                        let outcome = cached_tree_list(drive.as_ref(), &drive_id, &fid).await;
                         let mut st = state.lock().expect("walk lock");
                         st.in_flight -= 1;
                         match outcome {
@@ -354,11 +663,13 @@ async fn walk_drive_concurrent(
 }
 
 /// 跨盘重复文件清理：全盘并发扫描 +（文件名, 大小）增量折叠分组，只保留 ≥2 份的组。
-/// 扫描期间每个网盘完成时发 `aggregate://duplicates-progress` 进度事件
+/// 每盘的文件树带 10 分钟缓存：命中直接折叠不发请求（增删改文件后按盘失效）；
+/// force=true 绕过缓存重新扫描。扫描期间每个网盘完成时发进度事件
 #[tauri::command]
 pub async fn duplicates_all(
     app: tauri::AppHandle,
     manager: State<'_, DriveManager>,
+    force: bool,
 ) -> Result<DuplicatesReport> {
     let drives = resolved_drives(&manager).await;
     let total = drives.len();
@@ -374,7 +685,36 @@ pub async fn duplicates_all(
             let completed = Arc::clone(&completed);
             let app = app.clone();
             async move {
-                let outcome = walk_drive_concurrent(drive, kind.root_fid(), DUP_WORKERS_PER_DRIVE).await;
+                // 树缓存命中：直接折叠，不发任何网盘请求
+                if !force && let Some(files) = dup_trees_get(&drive_id) {
+                    scanned.fetch_add(files.len(), std::sync::atomic::Ordering::Relaxed);
+                    let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let _ = app.emit(
+                        DUP_PROGRESS_EVENT,
+                        json!({
+                            "total": total,
+                            "completed": done,
+                            "scanned": scanned.load(std::sync::atomic::Ordering::Relaxed),
+                            "driveId": drive_id,
+                            "driveName": drive_name,
+                            "ok": true,
+                        }),
+                    );
+                    let mut fold = index.lock().expect("dup index lock");
+                    for file in files {
+                        let key = (file.name.to_lowercase(), file.size.unwrap_or(0));
+                        fold.entry(key).or_default().push(DuplicateFile {
+                            drive_id: drive_id.clone(),
+                            drive_name: drive_name.clone(),
+                            fid: file.fid.clone(),
+                            name: file.name.clone(),
+                            size: file.size.unwrap_or(0),
+                            time: file.time.clone(),
+                        });
+                    }
+                    return None;
+                }
+                let outcome = walk_drive_concurrent(drive, &drive_id, kind.root_fid(), DUP_WORKERS_PER_DRIVE).await;
                 let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let scanned_now = scanned.load(std::sync::atomic::Ordering::Relaxed);
                 // 每个网盘扫完即发进度事件，前端实时更新进度条
@@ -391,6 +731,7 @@ pub async fn duplicates_all(
                 );
                 match outcome {
                     Ok(files) => {
+                        dup_trees_store(&drive_id, &files);
                         scanned.fetch_add(files.len(), std::sync::atomic::Ordering::Relaxed);
                         let mut fold = index.lock().expect("dup index lock");
                         for file in files {

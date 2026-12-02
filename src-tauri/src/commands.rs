@@ -35,7 +35,9 @@ pub enum QrPoll {
 /// 失败的命令打印到 `pnpm tauri dev` 的终端，方便排查网盘接口问题
 fn logged<T>(command: &str, result: Result<T>) -> Result<T> {
     if let Err(e) = &result {
-        eprintln!("[allpan] {command} 失败：{e}");
+        // 上游错误原文可能几千字符，截断避免刷爆终端/日志
+        let message = e.to_string().chars().take(1500).collect::<String>();
+        eprintln!("[allpan] {command} 失败：{message}");
     }
     result
 }
@@ -47,6 +49,10 @@ fn file_name(name: &str) -> Result<&str> {
     }
     if name.contains(['/', '\\']) {
         return Err(AppError::Invalid("名称不能包含 / 或 \\".into()));
+    }
+    // 网盘侧的名称上限普遍 ≤255，提前拦下超长串（也防它被打进错误日志）
+    if name.chars().count() > 255 {
+        return Err(AppError::Invalid("名称过长（最多 255 字符）".into()));
     }
     Ok(name)
 }
@@ -186,6 +192,30 @@ pub fn remove_drive(manager: State<'_, DriveManager>, drive_id: String) -> Resul
     manager.remove(&drive_id)
 }
 
+/// 账号健康探活（见 monitor.rs）：连续两次登录态失败会自动移除并广播事件。
+/// 用户操作报 auth 错后前端立即调这个（操作失败算第一击），真失效几秒内撤出侧边栏
+#[tauri::command]
+pub async fn probe_account(
+    manager: State<'_, DriveManager>,
+    monitor: State<'_, Arc<crate::monitor::AccountMonitor>>,
+    drive_id: String,
+) -> Result<bool> {
+    let Some(account) = manager.list().into_iter().find(|a| a.id == drive_id) else {
+        return Ok(false);
+    };
+    Ok(
+        monitor
+            .verify_and_maybe_remove(&account.id, &account.name, account.root_fid, crate::monitor::FAST_CONFIRM)
+            .await,
+    )
+}
+
+/// 剪贴板分享识别开关（见 clipboard_watch.rs）
+#[tauri::command]
+pub fn set_clipboard_watch(enabled: bool) {
+    crate::clipboard_watch::set_enabled(enabled);
+}
+
 #[tauri::command]
 pub async fn refresh_quota(manager: State<'_, DriveManager>, drive_id: String) -> Result<DriveAccount> {
     logged("refresh_quota", manager.refresh_quota(&drive_id).await)
@@ -247,12 +277,20 @@ pub async fn create_folder(
 #[tauri::command]
 pub async fn rename_file(manager: State<'_, DriveManager>, drive_id: String, fid: String, name: String) -> Result<()> {
     let name = file_name(&name)?;
-    manager.drive(&drive_id).await?.rename(&fid, name).await
+    let result = async { manager.drive(&drive_id).await?.rename(&fid, name).await }.await;
+    if result.is_ok() {
+        crate::aggregate::invalidate_dup_trees(&drive_id);
+    }
+    logged("rename_file", result)
 }
 
 #[tauri::command]
 pub async fn delete_files(manager: State<'_, DriveManager>, drive_id: String, fids: Vec<String>) -> Result<()> {
-    manager.drive(&drive_id).await?.delete(&fids).await
+    let result = async { manager.drive(&drive_id).await?.delete(&fids).await }.await;
+    if result.is_ok() {
+        crate::aggregate::invalidate_dup_trees(&drive_id);
+    }
+    logged("delete_files", result)
 }
 
 /// 提取码为空视为不设；否则必须是 4 位字母或数字
@@ -289,6 +327,9 @@ pub async fn move_files(
     target_fid: String,
 ) -> Result<()> {
     let result = async { manager.drive(&drive_id).await?.move_files(&fids, &target_fid).await }.await;
+    if result.is_ok() {
+        crate::aggregate::invalidate_dup_trees(&drive_id);
+    }
     logged("move_files", result)
 }
 
@@ -300,6 +341,9 @@ pub async fn copy_files(
     target_fid: String,
 ) -> Result<()> {
     let result = async { manager.drive(&drive_id).await?.copy_files(&fids, &target_fid).await }.await;
+    if result.is_ok() {
+        crate::aggregate::invalidate_dup_trees(&drive_id);
+    }
     logged("copy_files", result)
 }
 
@@ -310,16 +354,22 @@ pub async fn list_trash(manager: State<'_, DriveManager>, drive_id: String) -> R
 
 #[tauri::command]
 pub async fn restore_files(manager: State<'_, DriveManager>, drive_id: String, fids: Vec<String>) -> Result<()> {
+    crate::aggregate::invalidate_trash_cache(&drive_id);
+    crate::aggregate::invalidate_dup_trees(&drive_id);
     logged("restore_files", async { manager.drive(&drive_id).await?.restore(&fids).await }.await)
 }
 
 #[tauri::command]
 pub async fn delete_forever(manager: State<'_, DriveManager>, drive_id: String, fids: Vec<String>) -> Result<()> {
+    crate::aggregate::invalidate_trash_cache(&drive_id);
+    crate::aggregate::invalidate_dup_trees(&drive_id);
     logged("delete_forever", async { manager.drive(&drive_id).await?.delete_forever(&fids).await }.await)
 }
 
 #[tauri::command]
 pub async fn empty_trash(manager: State<'_, DriveManager>, drive_id: String) -> Result<()> {
+    crate::aggregate::invalidate_trash_cache(&drive_id);
+    crate::aggregate::invalidate_dup_trees(&drive_id);
     logged("empty_trash", async { manager.drive(&drive_id).await?.empty_trash().await }.await)
 }
 
@@ -394,6 +444,12 @@ pub fn list_transfers(transfers: Transfers<'_>) -> Vec<TransferTask> {
     transfers.list()
 }
 
+/// 设置传输事件推送地址（webhook）；空串关闭
+#[tauri::command]
+pub fn set_webhook(transfers: Transfers<'_>, url: String) {
+    transfers.set_webhook(url);
+}
+
 /// dir 为空时保存到系统下载目录
 #[tauri::command]
 pub async fn start_download(
@@ -414,7 +470,32 @@ pub async fn start_upload(
     parent_fid: String,
     paths: Vec<String>,
 ) -> Result<Vec<TransferTask>> {
-    logged("start_upload", transfers.add_uploads(&drive_id, &parent_fid, paths).await)
+    let result = transfers.add_uploads(&drive_id, &parent_fid, paths).await;
+    // 上传会把新文件写进网盘：让重复清理的树缓存失效（转存也是删除副作用，走 restore 例外）
+    if result.is_ok() {
+        crate::aggregate::invalidate_dup_trees(&drive_id);
+    }
+    logged("start_upload", result)
+}
+
+/// 跨盘转存：A 盘的文件/文件夹复制到 B 盘。走「下载到本地暂存 → 上传」中继，
+/// 任务进传输列表（进度/暂停/重试）；支持秒传的网盘在上传段自动零流量直传
+#[tauri::command]
+pub async fn start_cross_transfer(
+    transfers: Transfers<'_>,
+    source_drive_id: String,
+    target_drive_id: String,
+    target_parent_fid: String,
+    files: Vec<DownloadItem>,
+) -> Result<Vec<TransferTask>> {
+    let result = transfers
+        .add_cross_transfers(&source_drive_id, &target_drive_id, &target_parent_fid, files)
+        .await;
+    // 目标盘的目录树会变（先建结构再传文件）：树缓存提前失效
+    if result.is_ok() {
+        crate::aggregate::invalidate_dup_trees(&target_drive_id);
+    }
+    logged("start_cross_transfer", result)
 }
 
 #[tauri::command]

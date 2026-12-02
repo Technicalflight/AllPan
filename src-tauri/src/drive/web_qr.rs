@@ -783,15 +783,14 @@ async fn tianyi_login_chain(http: &reqwest::Client) -> Result<(String, String, S
             .await
             .map_err(|e| AppError::Api(format!("天翼登录页打不开（{e}）")))?;
         for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
-            if let Ok(line) = value.to_str() {
-                if let Some((name, val)) = line.split(';').next().and_then(|p| p.split_once('=')) {
+            if let Ok(line) = value.to_str()
+                && let Some((name, val)) = line.split(';').next().and_then(|p| p.split_once('=')) {
                     if let Some(slot) = pairs.iter_mut().find(|(n, _)| n == name) {
                         slot.1 = val.trim().to_owned();
                     } else {
                         pairs.push((name.trim().to_owned(), val.trim().to_owned()));
                     }
                 }
-            }
         }
         match response.headers().get(reqwest::header::LOCATION) {
             Some(next) => hops = resolve_qr_url(&hops, next.to_str().unwrap_or_default()),
@@ -814,13 +813,21 @@ async fn tianyi_login_chain(http: &reqwest::Client) -> Result<(String, String, S
 /// 天翼扫码专用客户端：open.e.189.cn 的 POST 对 HTTP/2 有网关兼容问题，固定 HTTP/1.1；
 /// 重定向不自动跟随——登录链的 Cookie 要逐跳积累（自动跟随时 reqwest 不回传 Cookie）
 fn tianyi_client() -> Result<reqwest::Client> {
-    reqwest::ClientBuilder::new()
+    // 扫码弹窗期间每 1-2s 轮询一次：每次重建客户端 = 每次重新 TCP+TLS 握手。
+    // 客户端本身无会话状态（登录 Cookie 逐跳手动收集），缓存复用连接池
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::ClientBuilder::new()
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|e| AppError::Internal(format!("HTTP 客户端初始化失败（{e}）")))
+        .map_err(|e| AppError::Internal(format!("HTTP 客户端初始化失败（{e}）")))?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
 }
 
 /// 解析天翼登录域的 JSON 响应；失败时打原文便于定位
@@ -943,15 +950,14 @@ async fn poll_tianyi(_http: &reqwest::Client, state: &Value) -> Result<Outcome> 
                 let response = http.get(&hops).send().await
                     .map_err(|e| AppError::Api(format!("天翼扫码回跳失败（{e}）")))?;
                 for header in response.headers().get_all(reqwest::header::SET_COOKIE) {
-                    if let Ok(line) = header.to_str() {
-                        if let Some((name, val)) = line.split(';').next().and_then(|p| p.split_once('=')) {
+                    if let Ok(line) = header.to_str()
+                        && let Some((name, val)) = line.split(';').next().and_then(|p| p.split_once('=')) {
                             if let Some(slot) = pairs.iter_mut().find(|(n, _)| n == name) {
                                 slot.1 = val.trim().to_owned();
                             } else {
                                 pairs.push((name.trim().to_owned(), val.trim().to_owned()));
                             }
                         }
-                    }
                 }
                 match response.headers().get(reqwest::header::LOCATION) {
                     Some(next) => hops = resolve_qr_url(&hops, next.to_str().unwrap_or_default()),

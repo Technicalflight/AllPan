@@ -36,7 +36,8 @@ const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
                       Chrome/127.0.0.0 Safari/537.36";
 /// 电脑端下载接口要求的浏览器 UA（可从版本接口刷新，这里用固定回退值）
 const CLIENT_UA: &str = "Mozilla/5.0 115Browser/36.0.1";
-const PAGE_LIMIT: usize = 100;
+/// 115 web 端 files 接口单页上限 1150：小分页会让大目录的列表/重复扫描多花 10 倍 RTT
+const PAGE_LIMIT: usize = 1150;
 /// OSS 单次表单直传的文件上限
 const UPLOAD_MAX_SIZE: u64 = 5 * 1024 * 1024 * 1024;
 /// 删除接口的"需要确认"错误码，按文档再发一次即可

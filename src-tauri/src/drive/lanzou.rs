@@ -101,7 +101,15 @@ impl Lanzou {
         if size == 0 {
             return Err(AppError::Invalid("不能上传空文件".into()));
         }
-        let md5 = md5_hex(src, size, ctx)?;
+        // 整文件 MD5 是纯 CPU + 阻塞读：放 spawn_blocking，不占 runtime worker 线程
+        let md5 = {
+            let progress = std::sync::Arc::clone(&ctx.progress);
+            let cancel = ctx.cancel.clone();
+            let src = src.to_path_buf();
+            tokio::task::spawn_blocking(move || md5_hex(&src, size, progress.as_ref(), &cancel))
+                .await
+                .map_err(|e| AppError::Internal(format!("哈希线程失败：{e}")))?
+        };
         let pre: UploadTokenData = self
             .post_json(
                 "/proved/7n/getUpToken",
@@ -923,14 +931,19 @@ fn split_kinds(fids: &[String]) -> (Vec<String>, Vec<String>) {
     (folders, files)
 }
 
-fn md5_hex(path: &std::path::Path, size: u64, ctx: &UploadCtx) -> Result<String> {
+fn md5_hex(
+    path: &std::path::Path,
+    size: u64,
+    progress: &(dyn Fn(UploadProgress) + Send + Sync),
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Md5::new();
     let mut buf = vec![0u8; 1 << 20];
     let (mut read_total, mut reported) = (0u64, 0u64);
-    (ctx.progress)(UploadProgress::Hashing(0));
+    (progress)(UploadProgress::Hashing(0));
     loop {
-        if ctx.cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
         let n = std::io::Read::read(&mut file, &mut buf)?;
@@ -940,7 +953,7 @@ fn md5_hex(path: &std::path::Path, size: u64, ctx: &UploadCtx) -> Result<String>
         hasher.update(&buf[..n]);
         read_total += n as u64;
         if read_total - reported >= 16 * MB {
-            (ctx.progress)(UploadProgress::Hashing(read_total));
+            (progress)(UploadProgress::Hashing(read_total));
             reported = read_total;
         }
     }

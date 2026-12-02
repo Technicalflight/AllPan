@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowDownUp, Bot, CopyX, Ellipsis, Link2, Network, Plus, Search, Settings, Trash, Trash2, ArchiveRestore } from "lucide-react";
+import { ArrowDownUp, Bot, CopyX, Ellipsis, FolderSync, Gauge, Link2, Network, Plus, Search, Settings, Share2, Trash, Trash2, ArchiveRestore } from "lucide-react";
 import { toast } from "sonner";
 import { DriveBackdrop, DriveIcon } from "@/components/common/file-icon";
 import { ConfirmDialog } from "@/components/dialogs/confirm-dialog";
@@ -28,7 +28,7 @@ import { errorMessage } from "@/lib/api";
 import { DRIVE_KINDS } from "@/lib/drive-kinds";
 import { formatSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { useAppStore } from "@/store/app-store";
+import { useAppState, useTransfers, useAppActions } from "@/store/app-store";
 import type { AppView, DriveAccount } from "@/types/drive";
 
 /** 侧边栏底部的图标按钮，只显示图标，名字放在提示里；push 表示从这一项开始靠右 */
@@ -45,19 +45,115 @@ interface AppSidebarProps {
 }
 
 export function AppSidebar({ view, onViewChange, onAddDrive }: AppSidebarProps) {
-  const { state, removeDrive } = useAppStore();
+  const state = useAppState();
+  const transfers = useTransfers();
+  const { removeDrive } = useAppActions();
   const [removeTarget, setRemoveTarget] = useState<DriveAccount | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   // 网盘的文件页和回收站页都算选中这个网盘
   const viewDriveId = view.type === "drive" || view.type === "trash" ? view.driveId : undefined;
   const activeDrive = state.drives.find((d) => d.id === viewDriveId);
-  const activeTransfers = state.transfers.filter((t) => t.status !== "done").length;
-  const transferring = state.transfers.some((t) => t.status === "running");
+  const activeTransfers = transfers.filter((t) => t.status !== "done").length;
+  const transferring = transfers.some((t) => t.status === "running");
 
   return (
     // 侧边栏是 fixed 定位，需要让出顶部自绘标题栏的高度
     <Sidebar collapsible="icon" className="top-(--titlebar-height) h-[calc(100svh-var(--titlebar-height))]">
       <SidebarContent>
+        {/* 工具组放上面：固定数量的常用入口始终可见；网盘列表长，放在下方自然滚动 */}
+        <SidebarGroup>
+          <SidebarGroupLabel>工具</SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="跨盘搜索"
+                  isActive={view.type === "aggregateSearch"}
+                  onClick={() => onViewChange({ type: "aggregateSearch", keyword: "" })}
+                >
+                  <Search />
+                  <span>跨盘搜索</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="回收站聚合"
+                  isActive={view.type === "aggregateTrash"}
+                  onClick={() => onViewChange({ type: "aggregateTrash" })}
+                >
+                  <ArchiveRestore />
+                  <span>回收站聚合</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="重复文件清理"
+                  isActive={view.type === "duplicates"}
+                  onClick={() => onViewChange({ type: "duplicates" })}
+                >
+                  <CopyX />
+                  <span>重复清理</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton tooltip="容量中心" isActive={view.type === "space"} onClick={() => onViewChange({ type: "space" })}>
+                  <Gauge />
+                  <span>容量中心</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="解析分享链接"
+                  isActive={view.type === "shareLink"}
+                  onClick={() => onViewChange({ type: "shareLink" })}
+                >
+                  <Link2 />
+                  <span>解析分享链接</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="分享中心"
+                  isActive={view.type === "shareCenter"}
+                  onClick={() => onViewChange({ type: "shareCenter" })}
+                >
+                  <Share2 />
+                  <span>分享中心</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="目录同步与备份"
+                  isActive={view.type === "sync"}
+                  onClick={() => onViewChange({ type: "sync" })}
+                >
+                  <FolderSync />
+                  <span>目录同步</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="传输列表"
+                  isActive={view.type === "transfers"}
+                  onClick={() => onViewChange({ type: "transfers" })}
+                >
+                  <ArrowDownUp className={cn(transferring && "animate-pulse text-primary")} />
+                  <span>传输列表</span>
+                </SidebarMenuButton>
+                {activeTransfers > 0 && (
+                  // 数字变化时换 key，重新播放弹出动画
+                  <SidebarMenuBadge
+                    key={activeTransfers}
+                    className={cn("motion-pop", transferring && "rounded-full bg-primary/12 text-primary")}
+                  >
+                    {activeTransfers}
+                  </SidebarMenuBadge>
+                )}
+              </SidebarMenuItem>
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+
         <SidebarGroup>
           <SidebarGroupLabel>网盘</SidebarGroupLabel>
           <SidebarGroupAction title="添加网盘" onClick={onAddDrive}>
@@ -122,73 +218,6 @@ export function AppSidebar({ view, onViewChange, onAddDrive }: AppSidebarProps) 
                   </SidebarMenuButton>
                 </SidebarMenuItem>
               )}
-            </SidebarMenu>
-          </SidebarGroupContent>
-        </SidebarGroup>
-
-        <SidebarGroup>
-          <SidebarGroupLabel>工具</SidebarGroupLabel>
-          <SidebarGroupContent>
-            <SidebarMenu>
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  tooltip="跨盘搜索"
-                  isActive={view.type === "aggregateSearch"}
-                  onClick={() => onViewChange({ type: "aggregateSearch", keyword: "" })}
-                >
-                  <Search />
-                  <span>跨盘搜索</span>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  tooltip="回收站聚合"
-                  isActive={view.type === "aggregateTrash"}
-                  onClick={() => onViewChange({ type: "aggregateTrash" })}
-                >
-                  <ArchiveRestore />
-                  <span>回收站聚合</span>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  tooltip="重复文件清理"
-                  isActive={view.type === "duplicates"}
-                  onClick={() => onViewChange({ type: "duplicates" })}
-                >
-                  <CopyX />
-                  <span>重复清理</span>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  tooltip="解析分享链接"
-                  isActive={view.type === "shareLink"}
-                  onClick={() => onViewChange({ type: "shareLink" })}
-                >
-                  <Link2 />
-                  <span>解析分享链接</span>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  tooltip="传输列表"
-                  isActive={view.type === "transfers"}
-                  onClick={() => onViewChange({ type: "transfers" })}
-                >
-                  <ArrowDownUp className={cn(transferring && "animate-pulse text-primary")} />
-                  <span>传输列表</span>
-                </SidebarMenuButton>
-                {activeTransfers > 0 && (
-                  // 数字变化时换 key，重新播放弹出动画
-                  <SidebarMenuBadge
-                    key={activeTransfers}
-                    className={cn("motion-pop", transferring && "rounded-full bg-primary/12 text-primary")}
-                  >
-                    {activeTransfers}
-                  </SidebarMenuBadge>
-                )}
-              </SidebarMenuItem>
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>

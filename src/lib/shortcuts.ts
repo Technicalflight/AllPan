@@ -10,6 +10,7 @@ export const SHORTCUTS = {
   upload: ["Ctrl", "U"],
   refresh: ["F5"],
   search: ["Ctrl", "F"],
+  palette: ["Ctrl", "K"],
   help: ["?"],
 } as const satisfies Record<string, readonly string[]>;
 
@@ -56,6 +57,9 @@ export const SHORTCUT_GROUPS: { title: string; items: ShortcutItem[] }[] = [
   },
   {
     title: "其他",
-    items: [{ label: "显示快捷键", keys: SHORTCUTS.help }],
+    items: [
+      { label: "命令面板（搜页面/网盘/文件）", keys: SHORTCUTS.palette },
+      { label: "显示快捷键", keys: SHORTCUTS.help },
+    ],
   },
 ];

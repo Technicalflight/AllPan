@@ -26,7 +26,7 @@ use sha1::Sha1;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::{
-    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions,
+    DownloadLink, Drive, DriveFile, OpenedShare, Quota, ShareDownload, ShareLink, ShareOptions, ShareRecord,
     UploadCtx, UploadProgress, now_time, public_url, share_session, TIME_FORMAT,
 };
 use crate::error::{AppError, Result};
@@ -559,7 +559,6 @@ impl Xunlei {
         self.save_credentials();
         // 换新后验证码缓存作废
         self.web_captcha.lock().expect("captcha lock").clear();
-        self.save_credentials();
         Ok(())
     }
 
@@ -1671,6 +1670,51 @@ impl Drive for Xunlei {
         Ok(())
     }
 
+    /// 我创建的分享。已按网页版抓包校准（2026-11-29）：
+    /// GET /drive/v1/share/list?space=&limit=100&withCaptcha=true&withCredentials=true
+    async fn list_my_shares(&self) -> Result<Vec<ShareRecord>> {
+        let mut records = Vec::new();
+        let mut token = String::new();
+        loop {
+            super::check_page(records.len() / 100 + 1)?;
+            let url = format!(
+                "{PAN_BASE}/drive/v1/share/list?space=&limit=100&withCaptcha=true&withCredentials=true&page_token={token}"
+            );
+            let value = self.pan::<Value>(|| self.http.get(url.clone()), "GET:/drive/v1/share/list").await?;
+            let empty = Vec::new();
+            let list = ["shares", "list", "share_list", "records"]
+                .iter()
+                .find_map(|k| value.get(*k).and_then(Value::as_array))
+                .unwrap_or(&empty);
+            records.extend(list.iter().filter_map(parse_xunlei_share));
+            token = value
+                .get("next_page_token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if token.is_empty() || list.is_empty() {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
+    /// 取消分享。已按网页版抓包校准：POST /drive/v1/share/delete，
+    /// body {"space":"","share_id":…}，一次一条（批量由上层逐个调用）
+    async fn cancel_shares(&self, share_ids: &[String]) -> Result<()> {
+        for share_id in share_ids {
+            let body = json!({ "space": "", "share_id": share_id });
+            let url = format!("{PAN_BASE}/drive/v1/share/delete");
+            let _: Value = self
+                .pan::<Value>(
+                    || self.http.post(&url).json(&body),
+                    "POST:/drive/v1/share/delete",
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     /// 分享文件下载：转存一份到临时目录拿直链，结束后由传输队列删除副本
     async fn share_download_link(&self, session: &str, fid: &str) -> Result<ShareDownload> {
         let s: ShareSession = share_session(session)?;
@@ -1807,6 +1851,30 @@ struct FolderCreated {
 /// 前端约定的根 fid 是 "0"（已保存的账号也是），在这里统一换掉
 fn parent_id(fid: &str) -> &str {
     if fid == "0" { "" } else { fid }
+}
+
+/// 分享条目防御式解析：字段名逐字段回退，解析不出的条目跳过
+fn parse_xunlei_share(entry: &Value) -> Option<ShareRecord> {
+    let share_id = ["shareID", "shareId", "id"]
+        .iter()
+        .find_map(|k| match entry.get(*k) {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        })?;
+    let title = ["shareTitle", "title", "name", "shareName"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .unwrap_or_default();
+    let created = ["createdTime", "createTime", "createdAt"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .map(str::to_owned);
+    let password = ["passCode", "passcode", "pwd"]
+        .iter()
+        .find_map(|k| entry.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(ShareRecord { share_id, title: title.to_owned(), url: String::new(), created, expire_days: None, password })
 }
 
 #[derive(Deserialize)]

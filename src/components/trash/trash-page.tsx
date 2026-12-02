@@ -15,13 +15,13 @@ import { Separator } from "@/components/ui/separator";
 import { ApiError, api, errorMessage } from "@/lib/api";
 import { formatSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { useAppStore } from "@/store/app-store";
+import { useAppActions } from "@/store/app-store";
 import type { DriveAccount, DriveFile } from "@/types/drive";
 
 type Confirm = { type: "delete"; files: DriveFile[] } | { type: "empty" };
 
 export function TrashPage({ drive, onBack }: { drive: DriveAccount; onBack: () => void }) {
-  const { invalidateDrive, refreshQuota } = useAppStore();
+  const { invalidateDrive, refreshQuota } = useAppActions();
   const [files, setFiles] = useState<DriveFile[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);

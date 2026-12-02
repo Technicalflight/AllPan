@@ -11,14 +11,20 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { useAppStore } from "@/store/app-store";
-import type { CloseAction } from "@/types/drive";
+import { useAppState, useAppActions } from "@/store/app-store";
+import { ACCENTS } from "@/lib/theme";
+import { cn } from "@/lib/utils";
+import type { AppSettings, CloseAction } from "@/types/drive";
 
 const CLOSE_ACTION_ITEMS: { value: CloseAction; label: string }[] = [
   { value: "ask", label: "每次询问" },
   { value: "tray", label: "隐藏到托盘" },
   { value: "exit", label: "退出程序" },
 ];
+const DENSITY_OPTIONS = [
+  { value: "comfortable", label: "舒适" },
+  { value: "compact", label: "紧凑" },
+] as const;
 const CONCURRENCY_ITEMS = [1, 2, 3, 4, 5].map((n) => ({ value: String(n), label: `${n} 个` }));
 const CONNECTION_ITEMS = [1, 2, 4, 8, 16, 32].map((n) => ({ value: String(n), label: `${n} 个` }));
 /** 单位 KB/s */
@@ -34,9 +40,9 @@ const SPEED_LIMIT_ITEMS = [
 ];
 
 export function SettingsPage() {
-  const { state, updateSettings } = useAppStore();
-  const { settings } = state;
-  const { theme = "system", setTheme } = useTheme();
+  const { settings } = useAppState();
+  const { updateSettings } = useAppActions();
+    const { theme = "system", setTheme } = useTheme();
 
   return (
     <>
@@ -60,9 +66,56 @@ export function SettingsPage() {
                 </Label>
               ))}
             </RadioGroup>
+            <Row label="主题色" description="贯穿按钮、选中态与高亮的品牌色">
+              <div className="flex gap-2">
+                {ACCENTS.map((accent) => (
+                  <button
+                    key={accent.id}
+                    type="button"
+                    title={accent.label}
+                    aria-label={accent.label}
+                    aria-pressed={settings.accent === accent.id}
+                    className={cn(
+                      "size-7 rounded-full transition-all hover:scale-110",
+                      settings.accent === accent.id
+                        ? "ring-2 ring-foreground/70 ring-offset-2 ring-offset-background"
+                        : "ring-1 ring-black/10",
+                    )}
+                    style={{ background: accent.light }}
+                    onClick={() => updateSettings({ accent: accent.id })}
+                  />
+                ))}
+              </div>
+            </Row>
+            <Row label="界面密度" description="紧凑模式整体缩小字号，一屏显示更多内容">
+              <RadioGroup
+                value={settings.density}
+                onValueChange={(v) => v && updateSettings({ density: v as AppSettings["density"] })}
+                className="grid-cols-2"
+              >
+                {DENSITY_OPTIONS.map(({ value, label }) => (
+                  <Label key={value} className="cursor-pointer justify-between rounded-lg border p-3 transition-colors hover:bg-muted/50 has-data-checked:border-primary/60 has-data-checked:bg-primary/6">
+                    {label}
+                    <RadioGroupItem value={value} />
+                  </Label>
+                ))}
+              </RadioGroup>
+            </Row>
           </Section>
 
           <Section title="传输">
+            <Row
+              label="事件推送"
+              description="传输完成/失败时向该地址 POST JSON（wpush.cn、Server酱 等通知通道）；留空关闭"
+            >
+              <Input
+                className="w-64 min-w-0"
+                value={settings.webhookUrl}
+                placeholder="https://wpush.cn/push/…"
+                spellCheck={false}
+                onChange={(e) => updateSettings({ webhookUrl: e.target.value })}
+              />
+            </Row>
             <Row label="默认下载目录" description="留空则使用系统下载目录">
               <div className="flex max-w-full gap-2">
                 <Input
@@ -199,6 +252,12 @@ export function SettingsPage() {
             )}
             <Row label="完成通知" description="窗口不在前台时，传输完成或失败会弹出系统通知">
               <Switch checked={settings.notify} onCheckedChange={(checked) => updateSettings({ notify: checked })} />
+            </Row>
+            <Row label="剪贴板识别" description="复制了网盘链接或口令时弹出去转存引导">
+              <Switch
+                checked={settings.clipboardWatch}
+                onCheckedChange={(checked) => updateSettings({ clipboardWatch: checked })}
+              />
             </Row>
           </Section>
 
